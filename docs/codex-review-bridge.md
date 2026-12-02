@@ -42,6 +42,39 @@ but unready entries can remain; the eventual parent must impose a finite polling
 deadline and error budget, without treating silence as proof of child termination.
 This exchange is transient coordination, not durable recovery or execution fencing.
 
+`bin/codex_review_supervisor.py` adds an inactive synchronous parent-side execution
+operation. Its default launcher is the release's fixed `codex-runner.py --agent`
+helper, which selects read-only review tools. Only trusted parent configuration can
+choose a launcher, environment or finite timeout; these are not request fields.
+The supervisor strips inherited API-key variables and review-channel variables,
+snapshots context/screenshots into private temporary files, checks clean exact Git
+HEAD before and after, and rejects missing/failed/malformed/wrong-head results.
+It returns the actual normalized adapter result, including a blocking verdict
+unchanged. Successful model execution never means a clean review or permission to
+merge. The parent must preserve its actual transcript and apply the existing gates.
+
+The review process receives a private process group with bounded stdout (256 KiB),
+stderr (64 KiB) and elapsed runtime (at most 30 minutes). Git identity checks also
+have bounded output and five-second deadlines. The owning main thread handles
+SIGINT/TERM, cleans ordinary descendants with TERM/KILL, and restores handlers.
+The leader remains unreaped until group cleanup so its PID cannot be reused.
+Tests exercise actual subprocesses, ignoring children, closed pipes and parent
+termination, plus disposable Git changes and controlled adapter failures. Run
+`python3 bin/test-codex-review-supervisor.py` (14 tests). An independent review
+reproduced a signal between actual child creation and assignment to the parent.
+Signals now record a pending interruption instead of raising during launch; after
+ownership is recorded, execution stops through the cleanup path. A deterministic
+regression exercises that exact window with an actual child. Platforms without
+non-reaping POSIX child observation fail before launching a worker.
+
+This is not an owner-death or hostile-process containment mechanism: SIGKILL of
+the parent, descendants escaping with setsid/daemonization, forced owner death
+and externally interrupted cleanup still require qualified external supervision.
+It must not be used for broad shared-host execution or claimed as unattended
+recovery. No real Codex model trial runs in these tests, and they do not reproduce
+the builder's actual native-runtime filesystem failure. The adapter/broker does
+not invoke this operation yet; restricted integration remains unqualified.
+
 Protocol version 1 accepts only:
 
 - Parent-generated run identity and unique request identity (32 lowercase hex).
@@ -72,9 +105,10 @@ decision may be derived from acceptance by this module.
 2. Bind one owner to the builder lifecycle and existing project lock. Reconcile the
    actual checkout HEAD against the requested commit before and after review, and
    reject stale responses or replayed identities. Do not infer ownership expiry.
-3. Launch only fixed reviewer/usability operations with parent-selected executable,
-   configuration and role contracts. Strip inherited builder request channels;
-   use read-only reviewer tools and preserve picture-only usability isolation.
+3. Integrate the fixed supervisor operation into the owning parent loop. Keep
+   builder request channels out of reviewer children, preserve existing role
+   contracts/read-only tools and picture-only usability isolation. Bound all polls
+   and transport errors; manage one actual worker and do not infer ownership expiry.
 4. Bound output, request processing, execution time and cleanup. Exercise actual
    process-tree termination, parent interruption and uncertain outcomes. Keep
    runtime/transcript identity tied to the requested role, run, request and commit.
@@ -85,5 +119,5 @@ decision may be derived from acceptance by this module.
    `unrecorded-dependency` live fixture and inspect the separate review transcript
    and exact-head receipt. All retained provider-cap/replay/CI/deployment gates remain.
 
-This staged component does not repair live reviewer startup by itself or qualify
+These staged components do not repair live reviewer startup by themselves or qualify
 full GPT replay, real scoped GitHub execution or unattended operation.

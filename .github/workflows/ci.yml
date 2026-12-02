@@ -66,6 +66,9 @@ jobs:
       - name: Parent review mailbox (offline)
         run: python3 bin/test-codex-review-mailbox.py
 
+      - name: Parent review process supervision (offline)
+        run: python3 bin/test-codex-review-supervisor.py
+
       - name: Shared resource admission (offline)
         run: python3 bin/test-resource-guard.py
 
