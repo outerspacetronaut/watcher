@@ -60,6 +60,9 @@ jobs:
       - name: The Codex adapter suite (offline)
         run: python3 bin/test-codex-runner.py
 
+      - name: Parent review request validation (offline)
+        run: python3 bin/test-codex-review-request.py
+
       - name: Shared resource admission (offline)
         run: python3 bin/test-resource-guard.py
 
