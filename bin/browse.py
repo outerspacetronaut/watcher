@@ -135,6 +135,7 @@ class Browser:
 
     def __enter__(self):
         self._profile = tempfile.mkdtemp(prefix="watcher-browse-")
+        self._stderr = tempfile.TemporaryFile()
         to_chrome_r, to_chrome_w = os.pipe()
         from_chrome_r, from_chrome_w = os.pipe()
         # Chrome reads the protocol on fd 3 and writes it on fd 4. Move the two ends it
@@ -157,7 +158,7 @@ class Browser:
         self._proc = subprocess.Popen(
             ["bash", "-c", f'exec "$@" 3<&{child_in} 4>&{child_out}', "bash", *args],
             pass_fds=(child_in, child_out), stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL, stderr=self._stderr)
         os.close(child_in)
         os.close(child_out)
         self._w, self._r = to_chrome_w, from_chrome_r
@@ -194,23 +195,33 @@ class Browser:
                 self._proc.kill()
                 self._proc.wait()
             self._proc = None
+        self._stderr.close()
         shutil.rmtree(self._profile, ignore_errors=True)
         return False
 
     # --- the protocol ----------------------------------------------------------------
 
+    def _startup_error(self, message):
+        # Keep a bounded diagnostic instead of hiding the launcher's actual error
+        # behind a twenty-second protocol timeout. The file cannot block Chrome.
+        self._stderr.seek(0, os.SEEK_END)
+        size = self._stderr.tell()
+        self._stderr.seek(max(0, size - 2000))
+        detail = self._stderr.read().decode("utf-8", errors="replace").strip()
+        return BrowseError(message + ("\nBrowser stderr: " + detail if detail else ""))
+
     def _read_message(self, deadline):
         while b"\0" not in self._buf:
             left = deadline - time.time()
             if left <= 0:
-                raise BrowseError("browse.py: the browser stopped answering")
+                raise self._startup_error("browse.py: the browser stopped answering")
             ready, _, _ = select.select([self._r], [], [], left)
             if not ready:
                 continue
             chunk = os.read(self._r, 1 << 16)
             if not chunk:
-                raise BrowseError("browse.py: the browser exited "
-                                  f"(is {self.binary} a working Chrome?)")
+                raise self._startup_error("browse.py: the browser exited "
+                                          f"(is {self.binary} a working Chrome?)")
             self._buf += chunk
         raw, _, self._buf = self._buf.partition(b"\0")
         return json.loads(raw)
