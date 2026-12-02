@@ -59,3 +59,24 @@ with stable request IDs and independent readback.
 
 Run `python3 bin/test-resource-guard.py` for actual process contention, independent
 work, release after process death, partial-claim rollback, policy, and pressure tests.
+
+## Admission observations
+
+`status` includes `admission_history`: the 32 most recent decisions and unresolved
+deferred requests, including first/last deferral, attempt count, latest reason and
+age. Supply the same `--run-id` and resource set when retrying a milestone. An
+admission resolves that ID's waiting observation; it does not prove command success
+or resource release. Missing IDs get unique anonymous identities and cannot connect
+retries. Do not put private data in IDs or resource names. Arguments are never logged.
+
+The private SQLite journal retains 512 decisions and at most 256 unresolved waiting
+observations. First-deferral age survives event rotation. Requests are not expired
+automatically and are not a runnable queue: the caller still owns retry/cancellation.
+Abandoned requests require reconciliation; a full waiting table fails closed for
+new deferred identities. Existing kernel locks remain the sole ownership authority.
+History failures return 78 without executing a newly admitted command. Commands
+already running are never stopped because journaling later becomes unavailable.
+An admission is recorded before exec; an exec failure can therefore leave an
+admitted event with no running process. Use kernel/process evidence for current
+ownership and provider/project receipts for outcomes. Historical metadata alone
+cannot prove continuous exclusion of unmanaged work or cross-host device fencing.

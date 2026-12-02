@@ -6,6 +6,7 @@ Exit 75 means deferred, not failed production work. Kernel locks have no TTL: a 
 worker must not lose ownership merely because its heartbeat or coordinator is late.
 """
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -14,8 +15,69 @@ import math
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import sys
 import time
+import uuid
+
+EVENT_LIMIT = 512
+WAITING_LIMIT = 256
+
+
+def record_admission(root, run_id, resources, outcome, reason=''):
+    """Bounded observations, never ownership. Commit before allowing exec."""
+    observed = time.time()
+    reason = reason[:512]
+    encoded = json.dumps(resources)
+    with contextlib.closing(sqlite3.connect(root / 'admission.sqlite3', timeout=5)) as c:
+        c.executescript('''
+          CREATE TABLE IF NOT EXISTS events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, observed REAL NOT NULL,
+            run_id TEXT NOT NULL, resources TEXT NOT NULL,
+            outcome TEXT NOT NULL, reason TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS waiting (
+            run_id TEXT PRIMARY KEY, resources TEXT NOT NULL,
+            first_deferred REAL NOT NULL, last_deferred REAL NOT NULL,
+            attempts INTEGER NOT NULL, reason TEXT NOT NULL);
+        ''')
+        with c:
+            c.execute('BEGIN IMMEDIATE')
+            previous = c.execute('SELECT resources FROM waiting WHERE run_id=?', (run_id,)).fetchone()
+            if previous and previous[0] != encoded:
+                raise ValueError('pending run ID reused with different resources')
+            if outcome == 'deferred':
+                if not previous and c.execute('SELECT COUNT(*) FROM waiting').fetchone()[0] >= WAITING_LIMIT:
+                    raise ValueError('waiting observation limit reached; reconcile pending requests')
+                c.execute('''INSERT INTO waiting VALUES(?,?,?,?,1,?)
+                             ON CONFLICT(run_id) DO UPDATE SET last_deferred=excluded.last_deferred,
+                             attempts=waiting.attempts+1, reason=excluded.reason''',
+                          (run_id, encoded, observed, observed, reason))
+            else:
+                c.execute('DELETE FROM waiting WHERE run_id=?', (run_id,))
+            c.execute('INSERT INTO events(observed,run_id,resources,outcome,reason) VALUES(?,?,?,?,?)',
+                      (observed, run_id, encoded, outcome, reason))
+            c.execute('DELETE FROM events WHERE seq <= (SELECT MAX(seq) FROM events)-?', (EVENT_LIMIT,))
+
+
+def admission_history(root):
+    path = root / 'admission.sqlite3'
+    if not path.exists():
+        return {'coverage': 'not yet recorded', 'waiting_requests': [], 'recent_events': []}
+    with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as c:
+        c.row_factory = sqlite3.Row
+        waiting = []
+        for row in c.execute('SELECT * FROM waiting ORDER BY first_deferred'):
+            item = dict(row)
+            item['resources'] = json.loads(item['resources'])
+            item['age_seconds'] = max(0, time.time() - item['first_deferred'])
+            waiting.append(item)
+        events = []
+        for row in c.execute('SELECT * FROM events ORDER BY seq DESC LIMIT 32'):
+            item = dict(row)
+            item['resources'] = json.loads(item['resources'])
+            events.append(item)
+        return {'coverage': 'cooperating admissions only; admitted is not completion',
+                'waiting_requests': waiting, 'recent_events': events}
 
 
 def stamp():
@@ -112,8 +174,11 @@ def run(args):
     root = root_path()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     resources = sorted(set(args.resource + (['host-heavy'] if args.heavy else [])))
-    if not resources or any(not r or len(r) > 160 for r in resources):
+    if not resources or len(resources) > 32 or any(not r or len(r) > 160 for r in resources):
         raise ValueError('supply at least one resource, at most 160 characters per name')
+    if len(args.run_id) > 256:
+        raise ValueError('run ID exceeds 256 characters')
+    run_id = args.run_id or 'anonymous-' + uuid.uuid4().hex
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command:
         raise ValueError('supply a command after --')
@@ -139,6 +204,7 @@ def run(args):
                     reason = admission_reason(snapshot(), policy)
             if reason:
                 if time.monotonic() >= deadline:
+                    record_admission(root, run_id, resources, 'deferred', reason)
                     print(json.dumps({'status': 'deferred', 'reason': reason,
                                       'resources': resources, 'observed_at': stamp()}), file=sys.stderr)
                     return 75
@@ -149,9 +215,10 @@ def run(args):
                     handle.seek(0)
                     handle.truncate()
                     json.dump({'resource': name, 'pid': os.getpid(), 'started_at': stamp(),
-                               'host': socket.gethostname(), 'run_id': args.run_id}, handle)
+                               'host': socket.gethostname(), 'run_id': run_id}, handle)
                     handle.flush()
                     os.set_inheritable(handle.fileno(), True)
+                record_admission(root, run_id, resources, 'admitted')
                 os.execvp(command[0], command)
         finally:
             for handle in handles:
@@ -205,8 +272,9 @@ def main():
                             except ValueError:
                                 item = {'resource': 'claim-in-progress'}
                             value['held_resources'].append(item)
+                value['admission_history'] = admission_history(root.resolve())
             print(json.dumps(value))
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         print(json.dumps({'status': 'error', 'reason': str(exc)}), file=sys.stderr)
         return 78
     return 0

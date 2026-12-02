@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name('resource-guard.py')
 spec = importlib.util.spec_from_file_location('guard', SCRIPT)
@@ -100,6 +102,67 @@ class GuardTests(unittest.TestCase):
         for value in ('nan', 'inf', '-inf'):
             result = self.invoke('run', '--wait=' + value, '--resource', 'gpu', '--', 'true')
             self.assertEqual(result.returncode, 78, result.stderr)
+
+    def test_retry_age_and_admission_are_durable_and_private(self):
+        proc = self.worker()
+        for _ in range(2):
+            self.assertEqual(self.invoke('run', '--run-id', 'retry-1', '--resource', 'gpu', '--',
+                                         'echo', 'not-logged-secret').returncode, 75)
+        value = json.loads(self.invoke('status').stdout)['admission_history']
+        pending = value['waiting_requests'][0]
+        self.assertEqual((pending['run_id'], pending['attempts']), ('retry-1', 2))
+        self.assertLessEqual(pending['first_deferred'], pending['last_deferred'])
+        self.assertNotIn('not-logged-secret', json.dumps(value))
+        proc.terminate(); proc.wait()
+        self.assertEqual(self.invoke('run', '--run-id', 'retry-1', '--resource', 'gpu', '--', 'true').returncode, 0)
+        value = json.loads(self.invoke('status').stdout)['admission_history']
+        self.assertEqual(value['waiting_requests'], [])
+        self.assertEqual([e['outcome'] for e in value['recent_events'][:3]], ['admitted','deferred','deferred'])
+        self.assertEqual((self.root / 'admission.sqlite3').stat().st_mode & 0o777, 0o600)
+
+    def test_history_failure_never_executes_and_releases_locks(self):
+        (self.root / 'admission.sqlite3').mkdir()
+        marker = self.root / 'must-not-exist'
+        self.assertEqual(self.invoke('run', '--resource', 'gpu', '--', 'touch', str(marker)).returncode, 78)
+        self.assertFalse(marker.exists())
+        (self.root / 'admission.sqlite3').rmdir()
+        self.assertEqual(self.invoke('run', '--resource', 'gpu', '--', 'true').returncode, 0)
+
+    def test_event_retention_does_not_discard_old_pending_age(self):
+        with mock.patch.object(guard, 'EVENT_LIMIT', 8):
+            for i in range(guard.EVENT_LIMIT + 8):
+                guard.record_admission(self.root, 'still-waiting', ['gpu'], 'deferred', 'busy')
+        with sqlite3.connect(self.root / 'admission.sqlite3') as c:
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM events').fetchone()[0], 8)
+            self.assertEqual(c.execute('SELECT attempts FROM waiting').fetchone()[0], 16)
+
+    def test_pending_identity_cannot_switch_resources(self):
+        guard.record_admission(self.root, 'same-id', ['gpu'], 'deferred', 'busy')
+        self.assertEqual(self.invoke('run', '--run-id', 'same-id', '--resource', 'audio', '--', 'true').returncode, 78)
+        self.assertEqual(guard.admission_history(self.root)['waiting_requests'][0]['resources'], ['gpu'])
+
+    def test_first_deferral_and_capacity_are_not_silently_reset(self):
+        with mock.patch.object(guard.time, 'time', return_value=1000):
+            guard.record_admission(self.root, 'retry', ['gpu'], 'deferred', 'first')
+        with mock.patch.object(guard.time, 'time', return_value=1100):
+            guard.record_admission(self.root, 'retry', ['gpu'], 'deferred', 'second')
+        pending = guard.admission_history(self.root)['waiting_requests'][0]
+        self.assertEqual((pending['first_deferred'], pending['last_deferred'], pending['reason']),
+                         (1000, 1100, 'second'))
+        with mock.patch.object(guard, 'WAITING_LIMIT', 1):
+            with self.assertRaises(ValueError):
+                guard.record_admission(self.root, 'other', ['audio'], 'deferred', 'busy')
+        self.assertEqual(len(guard.admission_history(self.root)['waiting_requests']), 1)
+
+    def test_independent_concurrent_admissions_keep_all_events(self):
+        processes = [subprocess.Popen([sys.executable, str(SCRIPT), 'run', '--resource', 'independent-'+str(i),
+                                      '--run-id', 'concurrent-'+str(i), '--', 'true'], env=self.env)
+                     for i in range(6)]
+        for process in processes:
+            self.assertEqual(process.wait(timeout=10), 0)
+        events = guard.admission_history(self.root)['recent_events']
+        self.assertEqual(len(events), 6)
+        self.assertEqual(len({e['seq'] for e in events}), 6)
 
 
 if __name__ == '__main__':
