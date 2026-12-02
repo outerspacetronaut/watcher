@@ -18,6 +18,30 @@ It has no CLI, filesystem reads, model calls, subprocesses or verdict generation
 The current adapter does not import or activate it. Its offline suite is
 `python3 bin/test-codex-review-request.py`.
 
+`bin/codex_review_mailbox.py` now provides an inactive private filesystem exchange
+for these snapshots. It opens a parent-selected, owned mode700 directory without
+following its final component, pins a directory descriptor, and limits enumeration
+to 32 entries. Each request/reply has an exclusively created mode700 directory;
+an owned mode600 regular body must be complete before an empty ready marker is
+published. Partial/unready entries are not consumed. Bodies reject symlinks, FIFOs,
+multiple links, nonprivate permissions and oversize before reading, and are checked
+again for change during the bounded read. No existing message is overwritten.
+
+The parent uses `receive_request(window)` to bind the filename to the validated
+request identity and finite protocol window. Replies carry run/request/role/commit
+identity and at most 256 KiB of opaque payload; mismatched envelopes are rejected.
+The transport does not interpret that payload as a verdict. It exposes no process,
+network, model, credential or caller-selected filesystem authority. Its 19-test
+offline suite is `python3 bin/test-codex-review-mailbox.py`.
+
+The root's ancestors must be trusted and chosen by the parent, not a request.
+Same-user processes can modify exchange files: mode700 is privacy from other users,
+not authentication against a malicious builder. Snapshot checks do not establish
+continuous immutability. Invalid/unreadable entries are consumed once per receiver,
+but unready entries can remain; the eventual parent must impose a finite polling
+deadline and error budget, without treating silence as proof of child termination.
+This exchange is transient coordination, not durable recovery or execution fencing.
+
 Protocol version 1 accepts only:
 
 - Parent-generated run identity and unique request identity (32 lowercase hex).
@@ -41,9 +65,10 @@ decision may be derived from acceptance by this module.
 
 ## Required before activation
 
-1. Add a private per-run, bounded local transport. Enforce the wire bound before
-   allocation; reject nonregular/symlink inputs and snapshot bytes before use.
-   Do not expose a network listener or arbitrary filesystem reads/writes.
+1. Integrate the inactive mailbox with a parent-generated per-run root inside the
+   authorized fixture/workspace scope. Bound polling and transport-error attempts;
+   reconcile all children before cleanup. Never reuse a mailbox for another owner
+   or expose a network listener or arbitrary filesystem reads/writes.
 2. Bind one owner to the builder lifecycle and existing project lock. Reconcile the
    actual checkout HEAD against the requested commit before and after review, and
    reject stale responses or replayed identities. Do not infer ownership expiry.

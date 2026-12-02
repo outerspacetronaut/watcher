@@ -63,6 +63,9 @@ jobs:
       - name: Parent review request validation (offline)
         run: python3 bin/test-codex-review-request.py
 
+      - name: Parent review mailbox (offline)
+        run: python3 bin/test-codex-review-mailbox.py
+
       - name: Shared resource admission (offline)
         run: python3 bin/test-resource-guard.py
 
