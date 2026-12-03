@@ -6,6 +6,7 @@ not arbitrary worktree/partial-clone/submodule execution.
 """
 from contextlib import contextmanager
 import os
+import re
 from pathlib import Path
 import stat
 import tempfile
@@ -125,7 +126,10 @@ def git_view(checkout, deadline=None, cancel=None):
                             for entry in entries:
                                 check();count[0]+=1
                                 if count[0]>4096:raise ValueError('parent Git objects exceed entry bound')
-                                if entry.name=='info':continue
+                                # Only actual object buckets/packs are used by Git.
+                                # Ignore bookkeeping (e.g. maintenance.lock) as opaque
+                                # nonsemantic state; never parse config/alternates.
+                                if not re.fullmatch(r'(?:[0-9a-f]{2}|pack)',entry.name):continue
                                 nested=os.open(entry.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=child)
                                 try:
                                     sub=dest/entry.name;sub.mkdir(mode=0o700);copy_tree(nested,sub)

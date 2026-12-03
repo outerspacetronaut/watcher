@@ -68,8 +68,9 @@ def _checkout(checkout, commit, deadline, cancel, home=None):
         if match is None or home is None:
             raise ReviewError('review checkout has uncommitted work')
         try:
-            source = bounded_file(checkout/entry[3:], checkout, 64*1024)
-            trusted = bounded_file(home/match[1]/match[2], home, 64*1024)
+            limit=(128 if match[1]=='commands' else 64)*1024
+            source = bounded_file(checkout/entry[3:], checkout, limit)
+            trusted = bounded_file(home/match[1]/match[2], home, limit)
             if source != trusted:
                 raise ValueError('modified release prompt')
         except (OSError, ValueError) as exc:

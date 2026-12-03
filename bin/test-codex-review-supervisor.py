@@ -258,6 +258,25 @@ class Reviews(unittest.TestCase):
             (directory/'unrelated.txt').write_text('preserve')
             with self.assertRaisesRegex(supervisor.ReviewError,'uncommitted'):self.run_review()
 
+    def test_trusted_large_command_copy_does_not_relax_other_inputs(self):
+        home=self.root/'release';(home/'commands').mkdir(parents=True)
+        text='Retained command\n'+'x'*(70*1024)
+        (home/'commands/watch.md').write_text(text)
+        directory=self.checkout/'.claude/commands';directory.mkdir(parents=True)
+        (directory/'watch.md').write_text(text)
+        with mock.patch.dict(self.env,{'WATCHER_HOME':str(home)}):
+            self.assertEqual(self.run_review()['commit'],self.sha)
+            text='x'*(128*1024+1)
+            (home/'commands/watch.md').write_text(text);(directory/'watch.md').write_text(text)
+            with self.assertRaisesRegex(supervisor.ReviewError,'prompt copies'):self.run_review()
+
+    def test_object_maintenance_bookkeeping_is_not_source_identity(self):
+        (self.checkout/'.git/objects/maintenance.lock').write_text('owned fixture bookkeeping')
+        self.assertEqual(self.run_review()['commit'],self.sha)
+        self.git('commit','--allow-empty','-qm','stale submitted head')
+        with self.assertRaisesRegex(supervisor.ReviewError,'HEAD'):
+            self.run_review()
+
     def slow_git(self):
         directory=self.root/'slow-bin';directory.mkdir()
         executable=directory/'git'

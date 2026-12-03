@@ -137,7 +137,8 @@ images inside the authorized fixture root, outside the checkout. In this mode a
 usability context file is JSON with only `ask` and `you_get` string fields, plus the
 supplied PNG images; the review still runs in an empty directory with shell tools
 disabled. The parent supplies and checks the exact checkout commit through configuration-free
-anchored Git views. Contracts are bounded no-follow regular files. All parent
+anchored Git views. Contracts are bounded no-follow regular files: 128 KiB for
+commands, 64 KiB for roles; review contexts remain 64 KiB. All parent
 review agents execute from private empty directories outside the fixture, with
 user/project configuration ignored. Only exact trusted release prompt copies may
 coexist untracked with a clean checkout.

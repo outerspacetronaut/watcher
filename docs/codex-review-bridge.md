@@ -75,8 +75,11 @@ A field whitelist cannot establish semantic absence of code or malicious instruc
   256/64 KiB. Identity checks have bounded output and five-second timeouts.
 - Parent Git metadata is bounded to 16 MiB per file, 128 MiB total, 4096 entries
   and 16 nested directories. Snapshot construction also shares the deadline.
-  Role/command contracts use anchored no-follow reads, are regular single-link
-  owned files and are limited to 64 KiB; unsafe overrides fail before model startup.
+  Role/command contracts use anchored no-follow reads and are regular single-link
+  owned files. Roles are limited to 64 KiB; commands to 128 KiB, accommodating the
+  retained roughly70 KiB watch command. Review context remains 64 KiB. Unsafe or
+  oversized overrides fail before model startup; trusted harness copies have the
+  same per-kind limits.
 - Mailbox mode700 and message/transcript mode600 provide privacy from other users.
   They do not authenticate against a malicious same-user builder. Parent-selected
   root ancestors must be trusted; no network listener or arbitrary command bridge

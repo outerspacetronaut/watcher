@@ -179,6 +179,14 @@ class BridgeTests(unittest.TestCase):
         self.assertIn('project Codex configuration',json.loads(run.stdout)['error'])
         self.assertEqual(self.trace(),[])
 
+    def test_existing_large_command_contract_has_separate_finite_bound(self):
+        # The real retained watch.md is about70KiB, larger than review context.
+        prompt=self.home/'commands/watch.md';prompt.write_text('Retained command\n'+'x'*(70*1024))
+        self.assertEqual(self.helper(self.invoke())['helper_rc'],0)
+        prompt.write_text('x'*(128*1024+1))
+        before=len(self.trace());run=self.invoke();self.assertNotEqual(run.returncode,0)
+        self.assertEqual(len(self.trace()),before,'oversized command started a model')
+
     def test_unsafe_builder_contract_fails_before_model_launch(self):
         directory=self.checkout/'.claude/commands';directory.mkdir(parents=True)
         (directory/'watch.md').symlink_to(self.home/'commands/watch.md')

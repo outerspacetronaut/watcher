@@ -40,7 +40,7 @@ def contract(name, kind, cwd, home):
     for path,root in ((cwd / ".claude" / kind / (name + ".md"),cwd),
                       (home / kind / (name + ".md"),home)):
         if os.environ.get('WATCHER_CODEX_REVIEW_BRIDGE')=='1':
-            try:return markdown(path,snapshot(path,root,64*1024).decode('utf-8'))
+            try:return markdown(path,snapshot(path,root,(128 if kind=='commands' else 64)*1024).decode('utf-8'))
             except FileNotFoundError:continue
         if path.is_file():
             return markdown(path)
