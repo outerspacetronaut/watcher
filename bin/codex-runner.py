@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 
 from codex_review_bridge import ParentReviewLoop, submit, snapshot
 from codex_browser_pipe import BrowserDeferred
+from codex_review_request import screenshot_roles
 from codex_review_git import private_root
 from codex_review_supervisor import ReviewError
 from codex_work_limit import WorkBudget, WorkLimit
@@ -55,7 +56,15 @@ def build_prompt(args, cwd, home):
             raise ValueError("--agent requires --context-file")
         role = contract(args.agent, "agents", cwd, home)
         context = Path(args.context_file).read_text()
-        return ("You are an independent %s review, not the builder. Do not edit files, "
+        manifest=''
+        if args.agent=='usability':
+            if not args.image:raise ValueError('usability requires at least one --image')
+            labels=screenshot_roles(len(args.image),getattr(args,'image_role',[]))
+            descriptions={'after':'AFTER: proposed current commit','before':'BEFORE: existing baseline/live page'}
+            manifest='Screenshot provenance, in supplied --image order:\n'+'\n'.join(
+                '%s. %s' % (i+1,descriptions[label]) for i,label in enumerate(labels))+'\nLabels describe provenance, not a verdict. Identify the image/version supporting each finding.\n\n'
+        elif getattr(args,'image_role',[]):raise ValueError('image roles are only for usability')
+        return (manifest+"You are an independent %s review, not the builder. Do not edit files, "
                 "run mutating commands, post comments, or change the board. Return the "
                 "contract's verdict for the exact commit supplied. The checkout to inspect "
                 "is %s; use read-only commands with that explicit path.\n\n%s\n\n"
@@ -77,7 +86,12 @@ Reviews MUST be separate model runs, never the builder reviewing its own work.
 For reviewer or usability, write the required review context to a scratch file, then
 run: python3 {runner} --agent reviewer --context-file <scratch/context.txt>
 Use --agent usability for the picture-only pass and repeat --image <path> for its
-screenshots. Hand usability only the ask, You get, exact SHA, and screenshots; no diff,
+screenshots. For each --image, pair --image-role after or --image-role before
+in the same order: after is the proposed current commit, before is the existing
+baseline/live page. A single image defaults to after; multiple images require
+explicit roles. Example: --image <after/phone.png> --image-role after
+--image <after/desktop.png> --image-role after --image <before/phone.png> --image-role before.
+These fixed labels are provenance, not a verdict. Hand usability only the ask, You get, exact SHA, and screenshots; no diff,
 plan, code, or test results. The helper uses a read-only sandbox; usability also has
 shell tools disabled and runs in an empty directory without project instructions.
 For another project agent, read its .claude/agents/<name>.md and use an independent
@@ -213,6 +227,7 @@ def run(args):
     bridge = None
     work_budget = None
     try:
+        if getattr(args,'image_role',[]) and args.agent!='usability':raise ValueError('image roles are only for usability')
         if args.max_work_items or args.session_seconds is not None:
             if args.agent or os.environ.get('WATCHER_CODEX_REVIEW_BRIDGE')!='1':
                 raise ValueError('Codex work/elapsed limits require the restricted owning builder bridge')
@@ -364,6 +379,8 @@ def main():
     parser.add_argument("--agent", choices=("reviewer", "usability"))
     parser.add_argument("--context-file")
     parser.add_argument("--image", action="append", default=[])
+    parser.add_argument("--image-role",action="append",choices=("after","before"),default=[],
+                        help="usability screenshot provenance, paired by --image order")
     parser.add_argument("--dangerously-skip-permissions", action="store_true",
                         help="accepted for spawn.sh compatibility; sandbox is selected independently")
     parser.add_argument("--max-turns", type=int, default=0)

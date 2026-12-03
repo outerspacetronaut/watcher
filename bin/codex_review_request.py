@@ -33,6 +33,7 @@ class ReviewRequest:
     commit: str
     context: str
     images: tuple
+    image_roles: tuple = ()
 
 
 def _object(pairs):
@@ -79,6 +80,18 @@ def _png(encoded):
     return image
 
 
+def screenshot_roles(count, roles):
+    """Fixed provenance labels only; never free text, a verdict or authority."""
+    if type(count) is not int or not 0 < count <= MAX_IMAGES or type(roles) not in (list, tuple):
+        raise RequestError('invalid screenshot role count')
+    if not roles and count == 1:
+        return ('after',)  # Unambiguous legacy single proposed image.
+    if (len(roles) != count or any(type(x) is not str or x not in ('after', 'before') for x in roles)
+            or 'after' not in roles):
+        raise RequestError('each screenshot needs --image-role after or before; at least one after is required')
+    return tuple(roles)
+
+
 def decode_request(wire, expected_run_id):
     """Decode an already bounded byte snapshot; no filesystem or shell authority.
 
@@ -95,9 +108,10 @@ def decode_request(wire, expected_run_id):
                           parse_constant=lambda _: (_ for _ in ()).throw(RequestError('invalid JSON constant')))
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise RequestError('invalid review request JSON') from exc
-    _fields(data, ('version', 'run_id', 'request_id', 'role', 'commit', 'context', 'images'))
-    if type(data['version']) is not int or data['version'] != 1:
+    if type(data) is not dict or type(data.get('version')) is not int or data['version'] not in (1,2):
         raise RequestError('unsupported protocol version')
+    fields=('version', 'run_id', 'request_id', 'role', 'commit', 'context', 'images')
+    _fields(data,fields + (('image_roles',) if data['version']==2 else ()))
     if data['run_id'] != expected_run_id:
         raise RequestError('request belongs to another run')
     if type(data['request_id']) is not str or not re.fullmatch('[0-9a-f]{32}', data['request_id']):
@@ -109,11 +123,14 @@ def decode_request(wire, expected_run_id):
     images = data['images']
     if type(images) is not list or len(images) > MAX_IMAGES:
         raise RequestError('invalid screenshot count')
+    labels=data.get('image_roles',[])
+    if type(labels) is not list:raise RequestError('invalid screenshot roles')
     if data['role'] == 'reviewer':
         _fields(data['context'], ('text',))
         context = _text(data['context']['text'])
-        if images:
-            raise RequestError('source reviewer does not accept screenshots')
+        if images or labels:
+            raise RequestError('source reviewer does not accept screenshots or screenshot roles')
+        labels=()
     else:
         # A usability request cannot carry a diff, test log or source-code field.
         # Free text can still lie; structural filtering is not semantic isolation.
@@ -122,8 +139,9 @@ def decode_request(wire, expected_run_id):
         _text(context)
         if not images:
             raise RequestError('usability requires screenshots')
+        labels=screenshot_roles(len(images),labels)
     return ReviewRequest(data['run_id'], data['request_id'], data['role'],
-                         data['commit'], context, tuple(_png(p) for p in images))
+                         data['commit'], context, tuple(_png(p) for p in images),tuple(labels))
 
 
 class RequestWindow:

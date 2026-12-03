@@ -93,8 +93,17 @@ python3 "$WATCHER_HOME/bin/codex-runner.py" --agent reviewer \
   --context-file "$scratch/review-context.txt"
 
 python3 "$WATCHER_HOME/bin/codex-runner.py" --agent usability \
-  --context-file "$scratch/usability-context.txt" --image "$scratch/phone.png"
+  --context-file "$scratch/usability-context.txt" \
+  --image "$scratch/after/phone.png" --image-role after \
+  --image "$scratch/before/phone.png" --image-role before
 ```
+
+For multiple usability pictures, pair every `--image` with a fixed
+`--image-role after` or `--image-role before` in the same order. A single picture
+defaults to after. Roles describe image provenance, never a review verdict. The
+parent preserves order and roles in private filenames and the reviewer prompt,
+without exposing source, plans or test logs. The unchanged usability contract
+still decides what blocks.
 
 Both use a read-only sandbox and ignore user configuration. Usability runs from an
 empty directory with shell tools disabled; its context must contain only the ask,

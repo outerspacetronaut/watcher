@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real disposable Git/process supervision tests with a controlled adapter."""
 import json
+import base64
 import os
 from pathlib import Path
 import signal
@@ -26,6 +27,11 @@ assert 'OPENAI_API_KEY' not in os.environ and 'CODEX_API_KEY' not in os.environ
 assert not any(k.startswith('WATCHER_REVIEW_') for k in os.environ)
 assert os.environ.get('GIT_NO_REPLACE_OBJECTS')=='1'
 mode=os.environ.get('FAKE_MODE','ok')
+if mode=='images':
+ paths=[pathlib.Path(args[i+1]).name for i,x in enumerate(args) if x=='--image']
+ roles=[args[i+1] for i,x in enumerate(args) if x=='--image-role']
+ assert paths==['screenshot-0-after.png','screenshot-1-before.png'],paths
+ assert roles==['after','before'],roles
 if mode=='startup':
  print('failed to initialize in-process app-server client: Read-only file system',file=sys.stderr);sys.exit(30)
 if mode in ('hang','descendant'):
@@ -96,6 +102,13 @@ class Reviews(unittest.TestCase):
         self.assertIn('no blocking findings', result['adapter_result']['result'])
         result = self.run_review('blocking')
         self.assertEqual(result['adapter_result']['result'], 'Reviewed '+self.sha+': blocking')
+
+    def test_usability_provenance_survives_private_snapshot_and_child_arguments(self):
+        image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9N8AAAAASUVORK5CYII='
+        self.request=protocol.decode_request(json.dumps(dict(version=2,run_id='a'*32,request_id='b'*32,
+            role='usability',commit=self.sha,context=dict(ask='Show count',you_get='Visible count'),
+            images=[image,image],image_roles=['after','before'])).encode(),'a'*32)
+        self.assertEqual(self.run_review('images')['adapter_result']['subtype'],'success')
 
     def test_stale_head_before_launch_is_rejected(self):
         self.git('commit', '--allow-empty', '-qm', 'another head')

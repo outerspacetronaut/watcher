@@ -46,6 +46,11 @@ if review:
  if 'independent usability' in prompt:
   assert 'features.shell_tool=false' in args
   assert '--image' in args and os.getcwd()!=str(root/'worktree')
+  assert '--image-role' not in args
+  if mode=='usability_labeled':
+   assert '1. AFTER: proposed current commit' in prompt and '2. BEFORE: existing baseline/live page' in prompt
+   paths=[pathlib.Path(args[i+1]).name for i,x in enumerate(args) if x=='--image']
+   assert paths==['screenshot-0-after.png','screenshot-1-before.png'],paths
 else:
  if mode=='browser_defer':
   probe=subprocess.run([sys.executable,str(pathlib.Path(os.environ['RUNNER_BIN'])/'browse.py'),'check','file://'+os.environ['WATCHER_BROWSER_CHECKOUT']+'/site/index.html','--settle','0'],capture_output=True,text=True,timeout=4)
@@ -64,11 +69,16 @@ else:
   with ReviewMailbox(os.environ['WATCHER_REVIEW_MAILBOX'],os.environ['WATCHER_REVIEW_RUN_ID']) as m:
    for i in range(4):m.publish_request(uuid.uuid4().hex,b'{}')
   time.sleep(60)
- role='usability' if mode=='usability' else 'reviewer'
+ role='usability' if mode in ('usability','usability_labeled','usability_unlabeled_multi') else 'reviewer'
  context=root/'context.txt';context.write_text(json.dumps({'ask':'Show alert','you_get':'Visible alert'}) if role=='usability' else 'Review the fixture exact head and verification.')
  command=[sys.executable,str(pathlib.Path(os.environ['RUNNER_BIN'])/'codex-runner.py'),'--agent',role,'--context-file',str(context),'--output-format','json']
- if mode=='usability':
+ if role=='usability':
   image=root/'image.png';image.write_bytes(__import__('base64').b64decode(os.environ['PNG']));command+=['--image',str(image)]
+  if mode in ('usability_labeled','usability_unlabeled_multi'):
+   baseline=root/'before.png';baseline.write_bytes(image.read_bytes())
+   if mode=='usability_labeled':command+=['--image-role','after']
+   command+=['--image',str(baseline)]
+   if mode=='usability_labeled':command+=['--image-role','before']
  if mode=='too_many_images':command+=sum([['--image',str(root/'absent.png')] for _ in range(5)],[])
  child_env=dict(os.environ,SIMULATE_NESTED_READONLY='1')
  if mode=='different_tmpdir':
@@ -199,8 +209,21 @@ class BridgeTests(unittest.TestCase):
         review=next(e for e in events if e.get('type')=='watcher_review_completed')
         self.assertEqual(review['role'],'usability')
         self.assertEqual(review['image_sha256'],[hashlib.sha256(PNG).hexdigest()])
+        self.assertEqual(review['image_roles'],['after'])
         self.assertEqual(review['source_sha256'],hashlib.sha256((self.checkout/'site/index.html').read_bytes()).hexdigest())
         self.assertEqual(self.trace()[-1]['args'].count('--skip-git-repo-check'),1)
+
+    def test_multiple_screenshots_keep_roles_in_native_prompt_and_private_names(self):
+        reply=self.helper(self.invoke('usability_labeled'))
+        self.assertEqual(reply['helper_rc'],0,reply)
+        self.assertEqual([c['kind'] for c in self.trace()],['builder','review'])
+        self.assertIn('read-only',self.trace()[-1]['args'])
+
+    def test_unlabelled_multiple_screenshots_never_start_a_review_model(self):
+        reply=self.helper(self.invoke('usability_unlabeled_multi'))
+        self.assertNotEqual(reply['helper_rc'],0)
+        self.assertIn('image-role',reply['helper_stderr'])
+        self.assertEqual([c['kind'] for c in self.trace()],['builder'])
 
     def test_parent_agents_use_private_cwd_and_builder_grants_stay_in_fixture(self):
         self.assertEqual(self.helper(self.invoke())['helper_rc'],0)

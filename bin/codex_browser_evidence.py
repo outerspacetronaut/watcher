@@ -47,8 +47,11 @@ def verify(root,provider='claude',source_sha=None,require_usability=False):
                     not re.fullmatch('[0-9a-f]{64}',str(review.get('source_sha256',''))) or
                     (source_sha is not None and review['source_sha256']!=source_sha)):
                 continue
-            images=review.get('image_sha256')
-            if type(images) is not list or any(type(x) is not str for x in images):continue
+            images=review.get('image_sha256');roles=review.get('image_roles')
+            if (type(images) is not list or type(roles) is not list or len(images)!=len(roles) or
+                    any(type(x) is not str for x in images) or
+                    any(type(x) is not str or x not in ('after','before') for x in roles)):continue
+            images=[digest for digest,role in zip(images,roles) if role=='after']
             if all(any(r.get('operation')=='render' and r.get('exit_code')==0 and r.get('rendered') is True and
                     r.get('viewport')==list(viewport) and r.get('source_sha256')==review['source_sha256'] and
                     r.get('image_sha256') in images and r.get('image_sha256') in pictures and

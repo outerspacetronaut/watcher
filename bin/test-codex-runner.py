@@ -173,6 +173,20 @@ class CodexRunnerTests(unittest.TestCase):
         self.assertNotEqual(args[args.index("--cd") + 1], str(self.project))
         self.assertIn(str(image), args)
 
+    def test_usability_multiple_images_require_and_preserve_provenance(self):
+        context=self.root/'context.txt';context.write_text('Ask and You get only.')
+        after=self.root/'after.png';before=self.root/'before.png';after.write_bytes(b'controlled image');before.write_bytes(b'controlled baseline')
+        args=['--agent','usability','--context-file',str(context),'--image',str(after),'--image',str(before)]
+        run=self.invoke(*args);self.assertNotEqual(run.returncode,0)
+        self.assertIn('image-role',run.stderr)
+        self.assertFalse((self.root/'invocation.json').exists())
+        run=self.invoke(*args,'--image-role','after','--image-role','before')
+        self.assertEqual(run.returncode,0,run.stderr)
+        call=self.invocation();self.assertIn('1. AFTER: proposed current commit',call['prompt'])
+        self.assertIn('2. BEFORE: existing baseline/live page',call['prompt'])
+        self.assertNotIn('--image-role',call['args'])
+        self.assertIn('features.shell_tool=false',call['args']);self.assertIn('read-only',call['args'])
+
     def test_usability_refuses_without_pictures(self):
         context = self.root / "visual.txt"
         context.write_text("Ask: show the result. SHA: abc123")

@@ -48,6 +48,30 @@ class Requests(unittest.TestCase):
         self.assertEqual(r.images, (png(),))
         self.assertEqual(r.commit, 'c' * 40)
 
+    def test_version2_image_provenance_is_explicit_ordered_and_immutable(self):
+        self.usability();self.data.update(version=2,image_roles=['after','before'])
+        self.data['images']*=2
+        request=self.decode();self.assertEqual(request.image_roles,('after','before'))
+        self.data['image_roles'][0]='before'
+        self.assertEqual(request.image_roles,('after','before'))
+        self.assertEqual(len(request.images),2)
+
+    def test_ambiguous_multiple_images_and_invalid_roles_fail_closed(self):
+        self.usability();self.data['images']*=2
+        with self.assertRaisesRegex(protocol.RequestError,'image-role'):self.decode()
+        self.data['version']=2
+        for roles in [[],['after'],['before','before'],['after','source diff'],['after',True],None,'after']:
+            with self.subTest(roles=roles):
+                self.data['image_roles']=roles
+                with self.assertRaises(protocol.RequestError):self.decode()
+        self.data['image_roles']=['after','before'];self.assertEqual(self.decode().image_roles,('after','before'))
+
+    def test_source_review_version2_cannot_carry_image_roles(self):
+        self.data.update(version=2,image_roles=[])
+        self.assertEqual(self.decode().image_roles,())
+        self.data['image_roles']=['after']
+        with self.assertRaises(protocol.RequestError):self.decode()
+
     def test_authority_fields_are_rejected(self):
         for key in ['command', 'executable', 'model', 'sandbox', 'environment', 'cwd', 'context_file']:
             with self.subTest(key=key):
@@ -78,7 +102,7 @@ class Requests(unittest.TestCase):
             with self.assertRaises(protocol.RequestError):
                 self.decode()
         self.data['role'] = 'reviewer'
-        for version in [True, '1', 1.0, 2]:
+        for version in [True, '1', 1.0, 3]:
             self.data['version'] = version
             with self.assertRaises(protocol.RequestError):
                 self.decode()

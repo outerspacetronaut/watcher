@@ -97,3 +97,24 @@ attempt/ledger entry and queues remaining cases. Reconcile the actual job before
 retrying only the pending oracle/checks on the retained fixture. Never replay a
 completed model merely to repeat a deferred browser check. Current production
 spawner retry handling is still unadapted.
+
+
+## Screenshot provenance
+
+The review helper/protocol preserves a fixed after/before role for each image,
+paired by image order. Version2 carries bounded `image_roles` data; old source
+reviews and an unambiguous single proposed image remain readable. Multiple
+unlabelled images, all-before input, free-text labels and mismatched counts fail
+before a review model starts. A single image defaults to after.
+
+The native reviewer receives role-labelled private PNG names and an explicit
+ordered provenance manifest: after is the proposed current commit, before is the
+existing baseline/live page. Labels are factual provenance, not a verdict or an
+instruction to suppress findings. The retained usability contract is unchanged;
+no code, diff, plan or test result is added to its inputs. Findings can identify
+which image/version they concern.
+
+Actual completion evidence preserves roles alongside image hashes. Only images
+labelled after can satisfy source/current-commit desktop/phone qualification;
+baseline images cannot stand in for the proposed result. Genuine review verdicts,
+all previous replay assertions and failure/receipt/deployment gates remain.

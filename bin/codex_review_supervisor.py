@@ -198,6 +198,14 @@ def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=
         raise ReviewError('invalid validated review request')
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 1800:
         raise ReviewError('invalid finite review timeout')
+    if request.role=='usability':
+        from codex_review_request import screenshot_roles
+        try:
+            labels=screenshot_roles(len(request.images),request.image_roles)
+        except ValueError as exc:raise ReviewError('invalid usability screenshot provenance') from exc
+    else:
+        if request.images or request.image_roles:raise ReviewError('source review cannot accept images or image roles')
+        labels=()
     checkout = Path(checkout).resolve()
     deadline = time.monotonic() + timeout
     env = dict(os.environ if parent_env is None else parent_env)
@@ -217,10 +225,10 @@ def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=
         command = list(launcher) if launcher is not None else [sys.executable, str(HERE / 'codex-runner.py')]
         command += ['--agent', request.role, '--context-file', str(context), '--output-format', 'json']
         for i, image in enumerate(request.images):
-            path = root / ('screenshot-%s.png' % i)
+            path = root / ('screenshot-%s-%s.png' % (i,labels[i]))
             path.write_bytes(image)
             path.chmod(0o600)
-            command += ['--image', str(path)]
+            command += ['--image', str(path),'--image-role',labels[i]]
         wire = _capture(command, checkout, env, deadline, cancel=cancel)
     _checkout(checkout, request.commit, deadline, cancel, home)
     def strict(pairs):

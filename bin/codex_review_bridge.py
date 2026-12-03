@@ -19,7 +19,7 @@ import time
 import uuid
 
 from codex_review_request import (decode_request, RequestWindow, RequestError,
-                                  MAX_CONTEXT_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES)
+                                  MAX_CONTEXT_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES, screenshot_roles)
 from codex_review_mailbox import ReviewMailbox, MailboxError
 from codex_review_git import bounded_file as snapshot
 from codex_review_supervisor import execute_review, ReviewError, ReviewInterrupted, _stop
@@ -80,6 +80,8 @@ def submit(args, cwd):
         raise ValueError('--agent requires --context-file')
     if len(args.image) > MAX_IMAGES:
         raise ValueError('too many review screenshots')
+    labels=screenshot_roles(len(args.image),getattr(args,'image_role',[])) if args.agent=='usability' else ()
+    if args.agent!='usability' and getattr(args,'image_role',[]):raise ValueError('image roles are only for usability')
     context = snapshot(args.context_file, root, MAX_CONTEXT_BYTES).decode('utf-8')
     context = {'text': context} if args.agent == 'reviewer' else strict_json(context)
     head=snapshot(checkout/'.git/HEAD',root,4096).decode('ascii').strip()
@@ -93,8 +95,8 @@ def submit(args, cwd):
             matches=[line.split()[0] for line in packed.splitlines() if len(line.split())==2 and line.split()[1]==ref]
             if len(matches)!=1:raise ValueError('missing exact fixture HEAD')
             head=matches[0]
-    data = dict(version=1, run_id=run_id, request_id=uuid.uuid4().hex,
-                role=args.agent, commit=head,
+    data = dict(version=2, run_id=run_id, request_id=uuid.uuid4().hex,
+                role=args.agent, commit=head, image_roles=list(labels),
                 context=context, images=[base64.b64encode(snapshot(p, root, MAX_IMAGE_BYTES)).decode()
                                          for p in args.image])
     wire = json.dumps(data).encode()
@@ -224,6 +226,7 @@ class ParentReviewLoop:
                 transcript_path=result['transcript_path'])
             if self.browser and request.role=='usability':
                 event['image_sha256']=[hashlib.sha256(image).hexdigest() for image in request.images]
+                event['image_roles']=list(request.image_roles)
                 event['source_sha256']=hashlib.sha256(snapshot(self.checkout/'site/index.html',self.checkout,1024*1024)).hexdigest()
             self.on_review(event)
         except BrowserDeferred:

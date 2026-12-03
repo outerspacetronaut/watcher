@@ -149,9 +149,14 @@ t=threading.Thread(target=work);t.start();t.join()
         self.assertTrue(verify(self.root,'codex','a'*64))
         with self.assertRaisesRegex(ValueError,'receipt'):verify(self.root,'codex','b'*64)
         with self.assertRaisesRegex(ValueError,'usability'):verify(self.root,'codex',require_usability=True)
-        review=dict(type='watcher_review_completed',role='usability',commit='a'*40,session_id='genuine-review',codex_thread_id='separate-thread',transcript_path='retained-review',source_sha256='a'*64,image_sha256=[e['receipt']['image_sha256'] for e in events])
+        review=dict(type='watcher_review_completed',role='usability',commit='a'*40,session_id='genuine-review',codex_thread_id='separate-thread',transcript_path='retained-review',source_sha256='a'*64,image_sha256=[e['receipt']['image_sha256'] for e in events],image_roles=['after','after'])
         with (logs/'session.jsonl').open('a') as stream:stream.write(json.dumps(review)+'\n')
         self.assertTrue(verify(self.root,'codex','a'*64,require_usability=True))
+        review['image_roles']=['before','before']
+        (logs/'session.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in events+[review]))
+        with self.assertRaisesRegex(ValueError,'usability'):verify(self.root,'codex',require_usability=True)
+        review['image_roles']=['after','after']
+        (logs/'session.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in events+[review]))
         with self.assertRaisesRegex(ValueError,'receipt|usability'):verify(self.root,'codex','b'*64,require_usability=True)
         review['image_sha256']=review['image_sha256'][:1]
         (logs/'session.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in events+[review]))

@@ -501,7 +501,7 @@ python3 - "$TMP" <<'PYREVIEW'
 import sys,json
 from pathlib import Path
 logs=Path(sys.argv[1])/'claude-config';events=[json.loads(x) for x in (logs/'browser.jsonl').read_text().splitlines()]
-review=dict(type='watcher_review_completed',role='usability',commit='a'*40,session_id='fixture-review',codex_thread_id='separate-fixture-thread',transcript_path='fixture-review.jsonl',source_sha256='c'*64,image_sha256=[x['receipt']['image_sha256'] for x in events])
+review=dict(type='watcher_review_completed',role='usability',commit='a'*40,session_id='fixture-review',codex_thread_id='separate-fixture-thread',transcript_path='fixture-review.jsonl',source_sha256='c'*64,image_sha256=[x['receipt']['image_sha256'] for x in events],image_roles=['after','after'])
 (logs/'review.jsonl').write_text(json.dumps(review)+'\n')
 PYREVIEW
 EVAL_PROVIDER=codex run_check
