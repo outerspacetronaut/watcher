@@ -896,7 +896,8 @@ Reply A, B or C on this card, or say which way you lean, then move it.
 # card's screenshot. Disk is cheap; `claude`'s own cleanup (cleanupPeriodDays) ages them out.
 managed_backend_args() {
   MANAGED_BACKEND=("$WATCHER_REAL_CLAUDE" -p "$LANE_COMMAND $1" --dangerously-skip-permissions
-    --max-turns "$TICK_MAX_TURNS" --max-budget-usd "$TICK_MAX_BUDGET_USD" --output-format json)
+    --max-turns "$TICK_MAX_TURNS" --max-budget-usd "$TICK_MAX_BUDGET_USD"
+    --session-seconds "$MANAGED_SESSION_SECONDS" --output-format json)
 }
 
 print_claude_cmd() {
@@ -2059,10 +2060,14 @@ main() {
       workspace-write|read-only) ;;
       *) echo "spawn.sh: managed ticks forbid broad Codex sandbox access" >&2; return 78 ;;
     esac
-    if ! python3 -c 'import math,sys
-turns,budget,seconds=map(float,sys.argv[1:]); assert turns==0 and budget==0 and math.isfinite(seconds) and 0<seconds<=1800' \
-      "$TICK_MAX_TURNS" "$TICK_MAX_BUDGET_USD" "${WATCHER_TICK_TIMEOUT_SEC:-$(( TICK_TIMEOUT * 60 ))}"; then
-      echo "spawn.sh: managed Codex ticks require zero Claude caps and a finite deadline at most 1800s" >&2
+    # The owning adapter must end its own builder/review loop before the outer
+    # helper expires. Otherwise the helper can kill the adapter during nested
+    # cleanup and retain an uncertain outcome instead of its terminal receipt.
+    if ! MANAGED_SESSION_SECONDS="$(python3 -c 'import math,sys
+turns,budget,seconds=map(float,sys.argv[1:]); assert turns==0 and budget==0 and math.isfinite(seconds) and 11<=seconds<=1800
+print(format(seconds-10,".9g"))' \
+      "$TICK_MAX_TURNS" "$TICK_MAX_BUDGET_USD" "${WATCHER_TICK_TIMEOUT_SEC:-$(( TICK_TIMEOUT * 60 ))}")"; then
+      echo "spawn.sh: managed Codex ticks require zero Claude caps and a finite 11-1800s deadline with cleanup margin" >&2
       return 78
     fi
   fi

@@ -86,7 +86,12 @@ cannot prove continuous exclusion of unmanaged work or cross-host device fencing
 `WATCHER_MANAGED_TICKS=1` opts a **bounded `spawn.sh --once` invocation** into the
 Codex terminal-outcome consumer. It requires the restricted owning review bridge,
 zero Claude turn/dollar caps, a read-only or workspace-write Codex sandbox and an
-explicit finite deadline of at most 1,800 seconds. The default Claude path remains
+explicit finite deadline of 11 to 1,800 seconds. The native owning loop receives a
+deadline ten seconds shorter than its outer managed parent, allowing its normal
+builder/review cleanup and terminal receipt to finish before the parent expires.
+A cleanup failure still retains uncertain ownership and blocks another worker;
+the margin does not qualify arbitrary escaped descendants or owner death.
+The default Claude path remains
 unchanged. Managed mode pins this release’s `codex-runner.py` before launch;
 `WATCHER_CLAUDE` cannot select a legacy worker. Configure the existing trusted native
 Codex launcher through the adapter’s supported settings. Managed daemon mode is refused: this feature does not qualify an

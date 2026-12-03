@@ -2360,7 +2360,7 @@ chmod +x "$MANAGED_RELEASE/bin/codex-runner.py"
 managed_run() {
   local SPAWN="$MANAGED_RELEASE/bin/spawn.sh"
   WATCHER_HOME="$MANAGED_RELEASE" WATCHER_MANAGED_TICKS=1 WATCHER_CODEX_REVIEW_BRIDGE=1 TICK_MAX_TURNS=0 TICK_MAX_BUDGET_USD=0 \
-  WATCHER_TICK_TIMEOUT_SEC=5 CLAUDE_PROVIDER=codex run "$@"
+  WATCHER_TICK_TIMEOUT_SEC="${MANAGED_TIMEOUT_SEC:-15}" CLAUDE_PROVIDER=codex run "$@"
 }
 managed_fixture() {
   fresh_state
@@ -2423,10 +2423,10 @@ managed_run --once >/dev/null 2>"$TMP/managed946-recover.err"; RC=$?
 
 managed_fixture 947
 OUT="$(managed_run --dry-run 2>"$TMP/managed947.err")"; RC=$?
-if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q 'managed_tick.py' && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "managed dry-run prints supervised command without ownership writes or model launch"; else flunk "managed dry-run" "$OUT $(cat "$TMP/managed947.err")"; fi
+if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q 'managed_tick.py' && printf '%s' "$OUT" | grep -q -- '--session-seconds 5' && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "managed dry-run prints supervised command and earlier native deadline without ownership writes or model launch"; else flunk "managed dry-run" "$OUT $(cat "$TMP/managed947.err")"; fi
 managed_run >/dev/null 2>"$TMP/managed947-daemon.err"; RC=$?
 [ "$RC" = 78 ] && not_grepped "claude " && pass "unqualified managed daemon fails closed before any worker" || flunk "managed daemon enabled"
-SPAWN="$MANAGED_RELEASE/bin/spawn.sh" WATCHER_HOME="$MANAGED_RELEASE" WATCHER_MANAGED_TICKS=1 WATCHER_CODEX_REVIEW_BRIDGE=1 TICK_MAX_TURNS=1 TICK_MAX_BUDGET_USD=0 WATCHER_TICK_TIMEOUT_SEC=5 run --once >/dev/null 2>"$TMP/managed947-caps.err"; RC=$?
+SPAWN="$MANAGED_RELEASE/bin/spawn.sh" WATCHER_HOME="$MANAGED_RELEASE" WATCHER_MANAGED_TICKS=1 WATCHER_CODEX_REVIEW_BRIDGE=1 TICK_MAX_TURNS=1 TICK_MAX_BUDGET_USD=0 WATCHER_TICK_TIMEOUT_SEC=15 run --once >/dev/null 2>"$TMP/managed947-caps.err"; RC=$?
 [ "$RC" = 78 ] && not_grepped "claude " && pass "nonzero Claude caps fail before managed worker admission" || flunk "unsupported caps launched worker"
 managed_fixture 948
 cat > "$TMP/unqualified-legacy" <<'BADCLI'
@@ -2437,6 +2437,42 @@ BADCLI
 chmod +x "$TMP/unqualified-legacy"
 UNQUALIFIED_MARKER="$STATE/broad-launched" WATCHER_CLAUDE_OVERRIDE="$TMP/unqualified-legacy" managed_run --once >/dev/null 2>"$TMP/managed948.err"; RC=$?
 if [ "$RC" = 75 ] && [ ! -f "$STATE/broad-launched" ] && grepped "real=$MANAGED_RELEASE/bin/codex-runner.py"; then pass "managed mode pins the installed adapter before launch and ignores an unqualified legacy CLI"; else flunk "unqualified backend selected" "rc=$RC $(cat "$TMP/managed948.err")"; fi
+
+# A real nested process observes the inner deadline and returns a terminal result
+# before the outer helper expires. Without --session-seconds the inner controller
+# waits longer than its owner; that reproduces uncertain ownership instead of a
+# recoverable failed tick. No native Codex or network is involved.
+managed_fixture 949
+cp "$MANAGED_RELEASE/bin/codex-runner.py" "$TMP/managed-adapter-original"
+cat > "$MANAGED_RELEASE/bin/codex-runner.py" <<'INNER_DEADLINE'
+#!/usr/bin/env python3
+import json,os,sys,time
+from codex_review_supervisor import _capture,ReviewError
+inner=float(sys.argv[sys.argv.index('--session-seconds')+1]) if '--session-seconds' in sys.argv else 30
+command=[sys.executable,'-c',"import os,time;from pathlib import Path;Path(os.environ['QUALIFY_DEADLINE_CHILD_PID']).write_text(str(os.getpid()));time.sleep(120)"]
+try:
+    _capture(command,os.getcwd(),dict(os.environ),time.monotonic()+inner)
+except ReviewError:
+    print(json.dumps(dict(type='result',provider='codex',session_id='controlled-inner-deadline',subtype='error_during_execution',is_error=True)))
+    sys.exit(1)
+raise SystemExit(99)
+INNER_DEADLINE
+chmod +x "$MANAGED_RELEASE/bin/codex-runner.py"
+QUALIFY_DEADLINE_CHILD_PID="$STATE/inner-child.pid" MANAGED_TIMEOUT_SEC=11 managed_run --once >/dev/null 2>"$TMP/managed949.err"; RC=$?
+phase="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json" 2>/dev/null)"
+if [ "$RC" = 1 ] && [ "$phase" = reconciled ] && [ "$(cat "$STATE/attempts/949" 2>/dev/null)" = 1 ]; then pass "inner native deadline yields a recoverable terminal failure before the outer owner expires"; else flunk "inner/outer deadline ordering" "rc=$RC phase=$phase $(cat "$TMP/managed949.err")"; fi
+child="$(cat "$STATE/inner-child.pid" 2>/dev/null)"
+if [ -n "$child" ] && ! kill -0 "$child" 2>/dev/null; then pass "inner deadline joins its actual owned child"; else flunk "inner deadline left a child or never exercised one"; fi
+cp "$TMP/managed-adapter-original" "$MANAGED_RELEASE/bin/codex-runner.py"
+chmod +x "$MANAGED_RELEASE/bin/codex-runner.py"
+
+managed_fixture 950
+MANAGED_TIMEOUT_SEC=10 managed_run --once >/dev/null 2>"$TMP/managed950.err"; RC=$?
+if [ "$RC" = 78 ] && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "a deadline without cleanup margin is refused before a managed worker"; else flunk "insufficient managed cleanup margin" "rc=$RC $(cat "$TMP/managed950.err")"; fi
+
+managed_fixture 951
+OUT="$(MANAGED_TIMEOUT_SEC=11.5 managed_run --dry-run 2>"$TMP/managed951.err")"; RC=$?
+if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q -- '--seconds 11.5' && printf '%s' "$OUT" | grep -q -- '--session-seconds 1.5' && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "fractional finite deadlines preserve the cleanup margin without starting work"; else flunk "fractional managed deadline" "$OUT $(cat "$TMP/managed951.err")"; fi
 unset CLAUDE_PROVIDER BOARD_UNCLAIM_MODE
 CLAUDE_SUBTYPE=success CLAUDE_RC=0 BOARD_SHOW_FAIL=0
 
