@@ -25,6 +25,8 @@ os.chdir(args[args.index('--cd')+1])
 mode=os.environ.get('FAKE_BRIDGE_MODE','ok');review='You are an independent ' in prompt
 with (root/'trace.jsonl').open('a') as f:f.write(json.dumps(dict(kind='review' if review else 'builder',pid=os.getpid(),args=args,cwd=os.getcwd()))+'\n')
 def emit(x):print(json.dumps(x),flush=True)
+if review and 'independent usability' in prompt and args.count('--skip-git-repo-check')!=1:
+ print("error: '--skip-git-repo-check' cannot be used multiple times",file=sys.stderr);sys.exit(2)
 emit(dict(type='thread.started',thread_id='review-thread' if review else 'builder-thread'))
 if review:
  if os.environ.get('SIMULATE_NESTED_READONLY'):
@@ -190,6 +192,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(reply['helper_rc'],0,reply)
         calls=self.trace();self.assertNotEqual(calls[-1]['cwd'],str(self.checkout))
 
+    def test_usability_completion_binds_exact_source_and_supplied_image_bytes(self):
+        reply=self.helper(self.invoke('usability',**self.browser_config()))
+        self.assertEqual(reply['helper_rc'],0,reply)
+        events=[json.loads(line) for f in (self.root/'transcripts').rglob('*.jsonl') for line in f.read_text().splitlines()]
+        review=next(e for e in events if e.get('type')=='watcher_review_completed')
+        self.assertEqual(review['role'],'usability')
+        self.assertEqual(review['image_sha256'],[hashlib.sha256(PNG).hexdigest()])
+        self.assertEqual(review['source_sha256'],hashlib.sha256((self.checkout/'site/index.html').read_bytes()).hexdigest())
+        self.assertEqual(self.trace()[-1]['args'].count('--skip-git-repo-check'),1)
+
     def test_parent_agents_use_private_cwd_and_builder_grants_stay_in_fixture(self):
         self.assertEqual(self.helper(self.invoke())['helper_rc'],0)
         builder,review=self.trace()
@@ -257,6 +269,9 @@ class BridgeTests(unittest.TestCase):
                 self.assertTrue(json.loads(reply['helper_stdout'])['is_error'])
                 self.assertTrue(any(call['kind']=='review' for call in self.trace()))
                 for call in self.trace():self.stopped(call['pid'])
+                events=[json.loads(line) for f in (self.root/'transcripts').rglob('*.jsonl') for line in f.read_text().splitlines()]
+                self.assertTrue(any(e.get('type')=='watcher_review_failed' for e in events))
+                self.assertFalse(any(e.get('type')=='watcher_review_completed' for e in events))
 
     def test_error_budget_aborts_malformed_request_flood(self):
         run=self.invoke('invalid_requests');self.assertNotEqual(run.returncode,0)

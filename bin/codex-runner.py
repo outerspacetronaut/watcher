@@ -141,7 +141,8 @@ def codex_command(args, cwd):
     if model:
         cmd += ["--model", model]
     if args.agent == "usability":
-        cmd += ["--skip-git-repo-check", "--config", "features.shell_tool=false"]
+        if "--skip-git-repo-check" not in cmd:cmd += ["--skip-git-repo-check"]
+        cmd += ["--config", "features.shell_tool=false"]
     for path in args.image:
         cmd += ["--image", str(Path(path).resolve())]
     return cmd + ["-"]

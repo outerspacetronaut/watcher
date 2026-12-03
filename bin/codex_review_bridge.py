@@ -5,6 +5,7 @@ inside the already-authorized fixture root. Same-user authenticity, SIGKILL and
 daemon escape are not security/recovery guarantees; retain all deployment gates.
 """
 import base64
+import hashlib
 import json
 import math
 import re
@@ -217,16 +218,23 @@ class ParentReviewLoop:
                 timeout=min(self.review_seconds, remaining), parent_env=self.parent_env,
                 cancel=builder_alive)
             result = response['adapter_result']
-            self.on_review(dict(type='watcher_review_completed', run_id=request.run_id,
+            event=dict(type='watcher_review_completed', run_id=request.run_id,
                 request_id=request.request_id, role=request.role, commit=request.commit,
                 session_id=result['session_id'], codex_thread_id=result['codex_thread_id'],
-                transcript_path=result['transcript_path']))
+                transcript_path=result['transcript_path'])
+            if self.browser and request.role=='usability':
+                event['image_sha256']=[hashlib.sha256(image).hexdigest() for image in request.images]
+                event['source_sha256']=hashlib.sha256(snapshot(self.checkout/'site/index.html',self.checkout,1024*1024)).hexdigest()
+            self.on_review(event)
         except BrowserDeferred:
             raise
         except ReviewInterrupted as exc:
             self.pending_signal = exc.signum
             self.check()
         except (OSError, ReviewError) as exc:
+            self.on_review(dict(type='watcher_review_failed',run_id=request.run_id,request_id=request.request_id,
+                role=request.role,commit=request.commit,error_type=type(exc).__name__,
+                exit_status=getattr(exc,'exit_status',None)))
             response = dict(run_id=request.run_id, request_id=request.request_id,
                 role=request.role, commit=request.commit, error=str(exc))
         self.check()

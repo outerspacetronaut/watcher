@@ -55,8 +55,12 @@ requested viewport, decoded dimensions and actual result, never raw PNG payloads
 
 The sliver replay retains every earlier assertion and now additionally requires
 actual decoded desktop and phone PNGs even when the model parks Stuck. For Codex,
-matching parent render receipts are required; a shipped source version needs both
-renders bound to its exact bytes. Launch-count logs alone cannot qualify the gate.
+matching parent render receipts and a completed genuine separate usability review
+are required, including on Stuck. The review completion binds its exact commit,
+source bytes and supplied image hashes; both viewports must match actual renders.
+A shipped source version needs those renders and the usability completion bound
+to its exact bytes. A CLI startup failure is unavailable qualification, even if a
+model safely parks the card. Launch-count logs alone cannot qualify the gate.
 Full-page image height may exceed viewport height; width stays the requested
 viewport. These receipts bind bytes and execution, not a claim of human usability
 or authentication against malicious same-user work. Genuine separate reviews and
@@ -69,3 +73,9 @@ readonly helpers, real browser rendering and the strengthened retained visual ca
 before claiming the startup repair. All current CI, full replay, real scoped GitHub
 flow and isolated unattended recovery gates remain required. SIGKILL/daemon escape
 and production admission/progress integration remain unqualified.
+
+Reviewer CLI singleton arguments are canonicalized: the usability and bridge
+requirements share one `--skip-git-repo-check`, never append it twice. Native
+`exec --help` verifies argument acceptance without a model call. Bounded failed
+review events retain role, exact commit, error type and exit status, not raw
+stderr or protected data; failure never becomes a completed review receipt.

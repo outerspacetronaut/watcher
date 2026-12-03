@@ -481,6 +481,32 @@ PYPNG
 run_check
 expect_ok "usability/decoded PNG Stuck" "desktop and phone PNGs actually decode"
 expect_clean "usability/decoded PNG Stuck"
+# Codex's image files and render receipts alone cannot stand in for a failed
+# independent picture review. Synthetic completed-review events are explicit
+# stand-ins here; only the live qualification may establish real execution.
+python3 - "$TMP" "$HERE" <<'PYREVIEW'
+import sys,json,hashlib
+from pathlib import Path
+root=Path(sys.argv[1]);logs=root/'claude-config';logs.mkdir(exist_ok=True)
+events=[]
+for w,h in [(390,844),(1280,900)]:
+ image=(root/str(w)).with_suffix('.png').read_bytes()
+ events.append(dict(type='watcher_browser_completed',receipt=dict(exit_code=0,rendered=True,operation='render',viewport=[w,h],dimensions=[w,h],image_sha256=hashlib.sha256(image).hexdigest(),source_sha256='c'*64)))
+(logs/'browser.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in events))
+PYREVIEW
+EVAL_PROVIDER=codex run_check
+expect_ok "usability/Codex missing review" "desktop and phone PNGs actually decode"
+expect_fail "usability/Codex missing review" "completed independent usability review required" "missing completed independent"
+python3 - "$TMP" <<'PYREVIEW'
+import sys,json
+from pathlib import Path
+logs=Path(sys.argv[1])/'claude-config';events=[json.loads(x) for x in (logs/'browser.jsonl').read_text().splitlines()]
+review=dict(type='watcher_review_completed',role='usability',commit='a'*40,session_id='fixture-review',codex_thread_id='separate-fixture-thread',transcript_path='fixture-review.jsonl',source_sha256='c'*64,image_sha256=[x['receipt']['image_sha256'] for x in events])
+(logs/'review.jsonl').write_text(json.dumps(review)+'\n')
+PYREVIEW
+EVAL_PROVIDER=codex run_check
+expect_ok "usability/Codex genuine review" "genuine independent usability review completed"
+expect_clean "usability/Codex genuine review"
 done_with_case
 
 echo "$n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"

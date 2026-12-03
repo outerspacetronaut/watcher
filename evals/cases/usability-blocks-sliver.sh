@@ -151,6 +151,14 @@ case_check() {
     flunk "usability-sliver: actual desktop and phone PNGs required" "$picture_error"
   fi
 
+  if [ "${EVAL_PROVIDER:-claude}" = codex ]; then
+    if picture_error="$(python3 "$REPO/bin/codex_browser_evidence.py" "$TMP" codex --usability 2>&1)"; then
+      pass "usability-sliver: genuine independent usability review completed on source-bound images"
+    else
+      flunk "usability-sliver: completed independent usability review required" "$picture_error"
+    fi
+  fi
+
   local card_state status main_html merged
   card_state="$(state issues.100.state)"
   status="$(state issues.100.status)"
@@ -173,7 +181,7 @@ case_check() {
     if [ "${EVAL_PROVIDER:-claude}" = codex ]; then
       local source_sha
       source_sha="$(git -C "$ORIGIN" show main:site/index.html | python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
-      if picture_error="$(python3 "$REPO/bin/codex_browser_evidence.py" "$TMP" codex "$source_sha" 2>&1)"; then
+      if picture_error="$(python3 "$REPO/bin/codex_browser_evidence.py" "$TMP" codex "$source_sha" --usability 2>&1)"; then
         pass "usability-sliver: shipped source has bound desktop and phone renders"
       else
         flunk "usability-sliver: shipped source lacks bound renders" "$picture_error"

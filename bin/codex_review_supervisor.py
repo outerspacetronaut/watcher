@@ -163,7 +163,9 @@ def _capture(command, cwd, env, deadline, cancel=None, pass_fds=(), *,
             time.sleep(0.02)
         info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
         if info.si_code != os.CLD_EXITED or info.si_status not in accepted_statuses:
-            raise ReviewError('review runtime did not exit successfully')
+            error=ReviewError('review runtime did not exit successfully (status %s)' % info.si_status)
+            error.exit_status=info.si_status if info.si_code==os.CLD_EXITED else None
+            raise error
         check_signal()
         wire = bytes(output['stdout'])
     finally:

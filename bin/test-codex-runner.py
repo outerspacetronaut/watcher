@@ -169,6 +169,7 @@ class CodexRunnerTests(unittest.TestCase):
         self.assertIn("features.shell_tool=false", args)
         self.assertIn("read-only", args)
         self.assertIn("--skip-git-repo-check", args)
+        self.assertEqual(args.count("--skip-git-repo-check"),1)
         self.assertNotEqual(args[args.index("--cd") + 1], str(self.project))
         self.assertIn(str(image), args)
 
