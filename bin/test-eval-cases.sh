@@ -458,5 +458,30 @@ expect_fail "owner-comment/wrong lane" "no FYI naming builder" "architect lane"
 expect_ok   "owner-comment/wrong lane" "no new Needs comment posted"
 done_with_case
 
+# Browser launch attempts followed by Stuck used to pass without any picture.
+# These samples exercise the real retained case checker, with synthetic PNGs
+# explicitly standing in for captured images (not live browser qualification).
+build_case usability-blocks-sliver
+CASE_REAL_BROWSER=offline-sample
+parked_in_stuck
+card_edit "it['comments'].append('Needs @fixture-owner: phone column remains hidden')"
+printf 'browser started\nbrowser started\n' >> "$EVAL_LOG"
+run_check
+expect_fail "usability/zero-png Stuck" "actual desktop and phone PNGs required" "missing decoded screenshot"
+expect_ok "usability/zero-png Stuck" "found it could not fix the phone shot"
+python3 - "$TMP" "$HERE" <<'PYPNG'
+import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[2])
+from importlib.machinery import SourceFileLoader
+sample=SourceFileLoader('browser_samples',str(Path(sys.argv[2])/'test-codex-browser.py')).load_module()
+for w,h in [(390,844),(1280,900)]:
+ (Path(sys.argv[1])/str(w)).with_suffix('.png').write_bytes(sample.png(w,h))
+PYPNG
+run_check
+expect_ok "usability/decoded PNG Stuck" "desktop and phone PNGs actually decode"
+expect_clean "usability/decoded PNG Stuck"
+done_with_case
+
 echo "$n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"
 exit "$fail"

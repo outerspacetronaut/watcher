@@ -40,6 +40,20 @@ class ProviderTests(unittest.TestCase):
     def value(self,flag):
         args=json.loads(self.capture.read_text());return args[args.index(flag)+1]
 
+    def test_resource_deferral_is_retained_not_checked_or_ledgered(self):
+        self.stub.write_text('#!'+sys.executable+'\nimport json;print(json.dumps(dict(subtype="resource_deferred",is_error=True)));raise SystemExit(75)\n');self.stub.chmod(0o755)
+        case=self.root/'deferred.sh';case.write_text(CASE%'')
+        ledger=self.root/'ledger.jsonl'
+        p=subprocess.run(['bash','-c','source "$1"; run_case "$2"; rc=$?; echo CASE_RC=$rc; exit "$rc"',
+            'provider-test',str(BIN/'eval.sh'),str(case)],
+            env=dict(self.env,EVAL_PROVIDER='codex',EVAL_LEDGER=str(ledger)),capture_output=True,text=True,timeout=10)
+        self.assertEqual(p.returncode,75,p.stdout+p.stderr)
+        self.assertIn('DEFERRED:',p.stdout);self.assertNotIn('controlled adapter executed',p.stdout)
+        self.assertFalse(ledger.exists())
+        # The case intentionally survives admission deferral even without EVAL_KEEP.
+        kept=Path(p.stdout.split('retained: ',1)[1].splitlines()[0]);self.assertTrue(kept.exists())
+        __import__('shutil').rmtree(kept)
+
     def test_default_claude_limits_and_case_overrides_stay_unchanged(self):
         p=self.run_case('CASE_MAX_TURNS=20; CASE_MAX_BUDGET_USD=1; CASE_TIMEOUT_SEC=900')
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)

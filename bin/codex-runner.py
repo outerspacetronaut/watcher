@@ -20,6 +20,7 @@ import uuid
 from datetime import datetime, timezone
 
 from codex_review_bridge import ParentReviewLoop, submit, snapshot
+from codex_browser_pipe import BrowserDeferred
 from codex_review_git import private_root
 from codex_review_supervisor import ReviewError
 from codex_work_limit import WorkBudget, WorkLimit
@@ -316,6 +317,8 @@ def run(args):
                 result.setdefault("error", "Codex exited %s without a complete successful result" % rc)
     except WorkLimit as exc:
         result.update(subtype="error_work_item_limit", is_error=True, error=str(exc))
+    except BrowserDeferred as exc:
+        result.update(subtype="resource_deferred", is_error=True, error=str(exc))
     except (OSError, ValueError, InterruptedError, ReviewError) as exc:
         result["error"] = str(exc)
     finally:
@@ -351,7 +354,7 @@ def emit_result(args, result):
         print(result["result"])
     if result["is_error"]:
         print("codex-runner: " + str(result.get("error", "execution failed")), file=sys.stderr)
-    return 1 if result["is_error"] else 0
+    return 75 if result.get('subtype')=='resource_deferred' else (1 if result["is_error"] else 0)
 
 
 def main():

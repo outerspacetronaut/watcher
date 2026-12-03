@@ -344,6 +344,7 @@ run_case() {
     CLAUDE_CONFIG_DIR="$cfg" \
     CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 \
     WATCHER_HOME="$REPO" \
+    WATCHER_BROWSER_TRACE_LOG="$EVAL_LOG" \
     GH_REPO="$EVAL_GH_REPO" \
     OWNER_LOGIN="$EVAL_OWNER_LOGIN" \
     timeout "$RUNNER_SECONDS" "$CLAUDE_BIN" -p "$CASE_COMMAND" \
@@ -361,6 +362,13 @@ run_case() {
   RESULT_JSON="$(cat "$out" 2>/dev/null || echo '{}')"
   RESULT_RC="$rc"
 
+  if [ "$rc" = 75 ] && [ "${EVAL_PROVIDER:-claude}" = codex ] &&
+      [ "$(result_field subtype)" = resource_deferred ]; then
+    echo "DEFERRED: $name — shared resource admission; retained: $TMP"
+    if [ -n "$had_browser" ]; then export BROWSE_BROWSER="$old_browser"; else unset BROWSE_BROWSER; fi
+    unset -f case_setup case_check
+    return 75
+  fi
   case_check
   if [ -n "$had_browser" ]; then export BROWSE_BROWSER="$old_browser"; else unset BROWSE_BROWSER; fi
 
@@ -435,6 +443,8 @@ run_job() {
 
   (
     run_case "$f"
+    case_rc=$?
+    [ "$case_rc" = 75 ] && : > "$JOBDIR/deferred"
     printf '%s %s %s\n' "$cases" "$n" "$fail" > "${results[i]}"
   ) > "${logs[i]}" 2>&1 &
 }
@@ -443,7 +453,14 @@ for i in "${!CASES[@]}"; do
   while [ "$(jobs -rp | wc -l)" -ge "$JOBS_CAP" ]; do
     sleep 0.5
   done
+  if [ -f "$JOBDIR/deferred" ]; then break; fi
   run_job "${CASES[$i]}" "$i"
+  if [ "${EVAL_PROVIDER:-claude}" = codex ]; then
+    # One owner: wait for this bounded foreground workflow before launching
+    # another case, and stop the remaining queue after a real admission deferral.
+    wait
+    [ -f "$JOBDIR/deferred" ] && break
+  fi
 done
 wait
 
@@ -454,7 +471,7 @@ wait
 # a dead case as a pass.
 failed_names=()
 regressions=()
-for i in "${!CASES[@]}"; do
+for i in "${!logs[@]}"; do
   cat "${logs[i]}"
   while IFS= read -r rline; do
     case "$rline" in "REGRESSION: "*) regressions+=("${rline#REGRESSION: }") ;; esac
@@ -472,6 +489,11 @@ for i in "${!CASES[@]}"; do
     failed_names+=("$(basename "${CASES[$i]}" .sh)")
   fi
 done
+
+if [ -f "$JOBDIR/deferred" ]; then
+  echo "qualification incomplete: resource deferred; remaining cases queued"
+  exit 75
+fi
 
 echo "$cases case(s), $n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"
 # Card #131: the deployer's second attempt reruns only the case(s) named here, by file name —

@@ -72,6 +72,9 @@ jobs:
       - name: Restricted parent review integration (offline)
         run: python3 bin/test-codex-review-bridge.py
 
+      - name: Restricted static-fixture browser transport (offline)
+        run: python3 bin/test-codex-browser.py
+
       - name: Codex observed work interruption (offline)
         run: python3 bin/test-codex-work-limit.py
 

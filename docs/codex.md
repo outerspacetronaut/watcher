@@ -169,6 +169,10 @@ runtime tests are not real authenticated replay qualification. The restricted li
 code-changing fixture must pass unchanged before claiming the native startup fix.
 See [codex-review-bridge.md](codex-review-bridge.md) for limits and remaining gates.
 
+The optional fixed static-fixture browser route is documented in
+[codex-browser-bridge.md](codex-browser-bridge.md). It preserves readonly review
+grants and Codex network policy; it is not a general browser or deployed worker.
+
 ## Limits and validation
 
 Claude's `--max-turns` and `--max-budget-usd` have no equivalent in this adapter.

@@ -424,6 +424,13 @@ def main(argv):
         ap.error("shot needs the PNG to write: browse.py shot URL OUT.png")
 
     try:
+        if os.environ.get('WATCHER_BROWSER_CHANNEL'):
+            from codex_browser_client import run
+            from codex_browser_pipe import BrowserPipeError
+            try:return run(args)
+            except (OSError, ValueError, BrowserPipeError) as exc:
+                print('browse.py: '+str(exc), file=sys.stderr)
+                return 2
         with Browser(width=args.width, height=args.height) as b:
             b.goto(args.url)
             if args.wait and not b.wait_for(args.wait, timeout=max(args.settle, 8)):

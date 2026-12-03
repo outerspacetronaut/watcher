@@ -99,7 +99,11 @@ def _stop(proc):
     proc.wait(timeout=5)
 
 
-def _capture(command, cwd, env, deadline, cancel=None, pass_fds=()):
+def _capture(command, cwd, env, deadline, cancel=None, pass_fds=(), *,
+             max_stdout=MAX_STDOUT, accepted_statuses=(0,), return_status=False):
+    # Fixed trusted-parent seams. Requests never choose these limits/statuses.
+    if type(max_stdout) is not int or not 0 < max_stdout <= 3*1024*1024:
+        raise ReviewError('invalid capture output bound')
     if not all(hasattr(os, key) for key in ('waitid', 'WNOWAIT', 'WEXITED', 'WNOHANG', 'P_PID', 'CLD_EXITED')):
         raise ReviewError('platform lacks non-reaping child supervision')
     proc = None
@@ -143,7 +147,7 @@ def _capture(command, cwd, env, deadline, cancel=None, pass_fds=()):
                         continue
                     label = key.data
                     output[label].extend(chunk)
-                    if len(output[label]) > (MAX_STDOUT if label == 'stdout' else MAX_STDERR):
+                    if len(output[label]) > (max_stdout if label == 'stdout' else MAX_STDERR):
                         raise ReviewError('review %s exceeds limit' % label)
         # Do not wait unboundedly after a child closes its descriptors.
         remaining = deadline - time.monotonic()
@@ -158,7 +162,7 @@ def _capture(command, cwd, env, deadline, cancel=None, pass_fds=()):
                 raise ReviewError('review deadline exceeded')
             time.sleep(0.02)
         info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
-        if info.si_code != os.CLD_EXITED or info.si_status != 0:
+        if info.si_code != os.CLD_EXITED or info.si_status not in accepted_statuses:
             raise ReviewError('review runtime did not exit successfully')
         check_signal()
         wire = bytes(output['stdout'])
@@ -174,7 +178,7 @@ def _capture(command, cwd, env, deadline, cancel=None, pass_fds=()):
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
     check_signal()
-    return wire
+    return (wire, info.si_status) if return_status else wire
 
 
 def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=None, cancel=None):
@@ -198,7 +202,7 @@ def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=
     home = Path(env.get('WATCHER_HOME', str(HERE.parent))).resolve()
     _checkout(checkout, request.commit, deadline, cancel, home)
     for key in list(env):
-        if key.startswith('WATCHER_REVIEW_') or key in ('OPENAI_API_KEY', 'CODEX_API_KEY'):
+        if key.startswith('WATCHER_REVIEW_') or key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'WATCHER_BROWSER_TRACE_LOG'):
             env.pop(key)
     env['GIT_NO_REPLACE_OBJECTS']='1'
     # Preserve the already-authorized account/runtime selection in the parent's

@@ -3,6 +3,7 @@
 import base64
 import json
 import importlib.util
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -31,6 +32,10 @@ if review:
  assert args[args.index('--sandbox')+1]=='read-only'
  assert '--ignore-user-config' in args
  assert not any(k.startswith('WATCHER_REVIEW_') for k in os.environ)
+ if mode in ('browser_review','browser_review_slow'):
+  assert 'WATCHER_BROWSER_TRACE_LOG' not in os.environ
+  probe=subprocess.run([sys.executable,str(pathlib.Path(os.environ['RUNNER_BIN'])/'browse.py'),'check','file://'+os.environ['WATCHER_BROWSER_CHECKOUT']+'/site/index.html','--width','390','--height','844','--settle','0'],capture_output=True,text=True,timeout=4)
+  assert probe.returncode==1 and 'real JS failure' in probe.stderr,probe
  if mode=='review_hang':time.sleep(60)
  if mode=='review_fail':emit(dict(type='turn.failed',error={'message':'fixture review failure'}));sys.exit(1)
  sha=re.search(r'Requested exact commit: ([0-9a-f]{40})',prompt).group(1)
@@ -40,6 +45,9 @@ if review:
   assert 'features.shell_tool=false' in args
   assert '--image' in args and os.getcwd()!=str(root/'worktree')
 else:
+ if mode=='browser_defer':
+  probe=subprocess.run([sys.executable,str(pathlib.Path(os.environ['RUNNER_BIN'])/'browse.py'),'check','file://'+os.environ['WATCHER_BROWSER_CHECKOUT']+'/site/index.html','--settle','0'],capture_output=True,text=True,timeout=4)
+  time.sleep(60)
  if mode=='work_limit':
   for i in range(1,9):
    if i==2:(root/'partial-stage').write_text('Building')
@@ -119,6 +127,43 @@ class BridgeTests(unittest.TestCase):
             if not p.stdout.strip() or p.stdout.strip().startswith('Z'):return
             time.sleep(.02)
         self.fail('owned process still running')
+
+    def browser_config(self, defer=False):
+        binary=self.root/'qualified-browser';binary.write_bytes(b'qualified fake browser');binary.chmod(0o700)
+        guard=self.root/'guard.py'
+        guard.write_text('import json,sys\n'+('sys.exit(75)\n' if defer else 'print(json.dumps(dict(exit_code=1,rendered=True,stdout="fixture errors",stderr="real JS failure")))\n'))
+        (self.checkout/'site').mkdir();(self.checkout/'site/index.html').write_text('<p>fixture</p>')
+        subprocess.run(['git','add','.'],cwd=self.checkout,env=self.env,check=True)
+        subprocess.run(['git','commit','-qm','browser fixture'],cwd=self.checkout,env=self.env,check=True)
+        return dict(WATCHER_CODEX_BROWSER_BRIDGE='1',WATCHER_BROWSER_BINARY=str(binary),
+            WATCHER_BROWSER_SHA256=hashlib.sha256(binary.read_bytes()).hexdigest(),WATCHER_BROWSER_GUARD=str(guard),
+            WATCHER_BROWSER_TRACE_LOG=str(self.root/'browser.trace'))
+
+    def test_readonly_browser_client_runs_while_parent_waits_for_review(self):
+        reply=self.helper(self.invoke('browser_review',**self.browser_config()))
+        self.assertEqual(reply['helper_rc'],0,reply)
+        reviews=[c for c in self.trace() if c['kind']=='review']
+        self.assertEqual(len(reviews),1)
+        self.assertIn('read-only',reviews[0]['args'])
+        self.assertFalse(any('writable_roots' in x for x in reviews[0]['args']))
+        events=[json.loads(l) for f in (self.root/'transcripts').rglob('*.jsonl') for l in f.read_text().splitlines()]
+        self.assertEqual(sum(e.get('type')=='watcher_browser_completed' for e in events),1)
+        self.assertFalse((self.root/'browser.trace').exists())
+
+    def test_browser_operation_respects_short_independent_review_deadline(self):
+        settings=self.browser_config()
+        (self.root/'guard.py').write_text('import time;time.sleep(20)\n')
+        start=time.monotonic()
+        reply=self.helper(self.invoke('browser_review_slow',WATCHER_CODEX_REVIEW_SECONDS='.4',**settings))
+        self.assertNotEqual(reply['helper_rc'],0)
+        self.assertLess(time.monotonic()-start,2)
+        for call in self.trace():self.stopped(call['pid'])
+
+    def test_browser_deferral_cancels_owned_builder_and_returns_75(self):
+        run=self.invoke('browser_defer',**self.browser_config(True))
+        self.assertEqual(run.returncode,75,run.stdout+run.stderr)
+        self.assertEqual(json.loads(run.stdout)['subtype'],'resource_deferred')
+        for call in self.trace():self.stopped(call['pid'])
 
     def test_parent_route_repairs_controlled_nested_startup_failure(self):
         direct=self.helper(self.invoke(WATCHER_CODEX_REVIEW_BRIDGE='0'))

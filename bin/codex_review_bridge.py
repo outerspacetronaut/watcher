@@ -22,6 +22,8 @@ from codex_review_request import (decode_request, RequestWindow, RequestError,
 from codex_review_mailbox import ReviewMailbox, MailboxError
 from codex_review_git import bounded_file as snapshot
 from codex_review_supervisor import execute_review, ReviewError, ReviewInterrupted, _stop
+from codex_browser_pipe import BrowserParent, BrowserDeferred
+from codex_browser_parent import Renderer
 
 
 def strict_json(wire):
@@ -130,6 +132,10 @@ class ParentReviewLoop:
             raise ValueError('invalid finite bridge timeout')
         self.deadline = time.monotonic() + duration
         self.review_seconds = seconds('WATCHER_CODEX_REVIEW_SECONDS', 300)
+        browser_flag=parent_env.get('WATCHER_CODEX_BROWSER_BRIDGE','0')
+        if browser_flag not in ('0','1'):
+            raise ValueError('WATCHER_CODEX_BROWSER_BRIDGE must be 0 or 1')
+        renderer=Renderer(checkout,parent_env) if browser_flag=='1' else None
         self.run_id = uuid.uuid4().hex
         self.window = RequestWindow(self.run_id)
         self.path = tempfile.mkdtemp(prefix='watcher-review-', dir=self.root)
@@ -142,13 +148,33 @@ class ParentReviewLoop:
         self.errors = 0
         self.rc = None
         self.stopped = False
+        self.browser = None
+        if renderer:
+            channel=tempfile.mkdtemp(prefix='watcher-browser-',dir=self.root)
+            def record(response):
+                self.on_review(dict(type='watcher_browser_completed',
+                    run_id=response['run_id'],request_id=response['request_id'],
+                    receipt=response['receipt']))
+            self.browser=BrowserParent(channel,self.deadline,renderer,record,self.owner_alive)
+            self.parent_env.update(self.browser.environment(),WATCHER_BROWSER_CHECKOUT=str(checkout))
 
     def environment(self):
-        return dict(WATCHER_REVIEW_MAILBOX=self.path,
+        result = dict(WATCHER_REVIEW_MAILBOX=self.path,
                     WATCHER_REVIEW_RUN_ID=self.run_id,
                     WATCHER_REVIEW_CHECKOUT=str(self.checkout),
                     WATCHER_REVIEW_TEMP_BASE=str(self.root.parent),
                     WATCHER_REVIEW_DEADLINE=str(self.deadline))
+        if self.browser:
+            result.update(self.browser.environment(),WATCHER_BROWSER_CHECKOUT=str(self.checkout))
+        return result
+
+    def owner_alive(self):
+        self.check()
+        if self.proc is not None and os.waitid(os.P_PID,self.proc.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT) is not None:
+            raise InterruptedError('builder exited during parent operation')
+
+    def service_browser(self,active_deadline=None):
+        if self.browser:self.browser.service(active_deadline)
 
     def check(self):
         if self.pending_signal:
@@ -183,10 +209,10 @@ class ParentReviewLoop:
             remaining = self.deadline-time.monotonic()
             if remaining <= 0:
                 raise ReviewError('insufficient shared review deadline')
+            review_deadline=time.monotonic()+min(self.review_seconds,remaining)
             def builder_alive():
-                self.check()
-                if os.waitid(os.P_PID, self.proc.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT) is not None:
-                    raise InterruptedError('builder exited during independent review')
+                self.owner_alive()
+                self.service_browser(review_deadline)
             response = execute_review(request, self.checkout,
                 timeout=min(self.review_seconds, remaining), parent_env=self.parent_env,
                 cancel=builder_alive)
@@ -195,6 +221,8 @@ class ParentReviewLoop:
                 request_id=request.request_id, role=request.role, commit=request.commit,
                 session_id=result['session_id'], codex_thread_id=result['codex_thread_id'],
                 transcript_path=result['transcript_path']))
+        except BrowserDeferred:
+            raise
         except ReviewInterrupted as exc:
             self.pending_signal = exc.signum
             self.check()
@@ -214,6 +242,7 @@ class ParentReviewLoop:
                 self.check()
                 info = os.waitid(os.P_PID, self.proc.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT)
                 if info is None:
+                    self.service_browser()
                     self.dispatch()
                 if selector.get_map():
                     events = selector.select(.05)
@@ -256,6 +285,7 @@ class ParentReviewLoop:
             # remains the qualified outer harness's explicit responsibility.
             self.mailbox.close()
         finally:
+            if self.browser:self.browser.close()
             for sig, handler in self.handlers.items():
                 signal.signal(sig, handler)
         if self.pending_signal:
