@@ -314,20 +314,26 @@ wsleep() {
 
 usage() {
   cat <<USAGE >&2
-Usage: bin/spawn.sh [--dry-run | --once]
+Usage: bin/spawn.sh [--dry-run | --once [--recover-systemd <generation>]]
   (no flags)   the daemon loop systemd runs
   --dry-run    print the pick and the exact claude command, launch/write/claim nothing, exit 0
   --once       run one poll iteration and exit (tests)
+  --recover-systemd <generation>
+               after qualified owner death, create its supervisor receipt and reconcile
+               the exact terminal generation without polling or starting a worker
 USAGE
 }
 
 DRY_RUN=0
 ONCE=0
+RECOVER_SYSTEMD=
+RECOVER_SYSTEMD_SET=0
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --dry-run) DRY_RUN=1 ;;
       --once) ONCE=1 ;;
+      --recover-systemd) shift; [ $# -gt 0 ] || { echo "spawn.sh: --recover-systemd requires a generation" >&2; exit 2; }; RECOVER_SYSTEMD="$1"; RECOVER_SYSTEMD_SET=1 ;;
       -h|--help) usage; exit 0 ;;
       *) echo "spawn.sh: unknown argument '$1'" >&2; usage; exit 2 ;;
     esac
@@ -1107,6 +1113,23 @@ reconcile_managed_execution() {
   esac
 }
 
+recover_managed_systemd() {
+  local generation="$1" recovery_rc=0 reconciliation_rc=0
+  # The ledger validates the exact generation, pinned manager invocation, SIGKILL
+  # terminal state and empty cgroup before it writes a supervisor-origin receipt.
+  # Only after that durable transition may the ordinary spawner reconcile remote
+  # state. This path never polls for another card or launches a backend.
+  managed_execution recover-systemd "$generation" >/dev/null || recovery_rc=$?
+  [ "$recovery_rc" = 0 ] || return "$recovery_rc"
+  reconcile_managed_execution || reconciliation_rc=$?
+  [ "$reconciliation_rc" = 0 ] || return "$reconciliation_rc"
+  if [ "$MANAGED_RECOVERY_HANDLED" != 1 ]; then
+    log "systemd recovery did not produce a terminal generation; no worker started"
+    return 75
+  fi
+  return "$MANAGED_RECOVERY_RC"
+}
+
 launch_tick() {
   local n="$1" dir="$2" ts out err rc
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -1362,6 +1385,9 @@ handle_exit() {
   if [ "$MANAGED_TICKS" = 1 ]; then
     python3 -c 'import json,sys
 d=json.loads(sys.argv[1]); assert str(d.get("number"))==sys.argv[2] and isinstance(d.get("labels"),list) and d.get("state") in ("OPEN","CLOSED") and isinstance(d.get("status"),str)' "$show" "$n" || return 75
+    # Managed recovery must know both board and PR state before releasing a claim
+    # or consuming an attempt. Cache this read; failure is a real deferral.
+    pr="$(open_pr_for "$n")" || { log "handle_exit: current PR state for #$n is uncertain; preserving the terminal generation"; return 75; }
   fi
 
   has_in_flight="$(python3 -c 'import json,sys
@@ -1438,7 +1464,9 @@ $transcript_note
 
 </details>"
     fi
-    pr="$(open_pr_for "$n" || true)"
+    if [ "$MANAGED_TICKS" != 1 ]; then
+      pr="$(open_pr_for "$n" || true)"
+    fi
     if [ -n "$pr" ]; then
       # FYI-shaped (docs/talking-to-the-owner.md): nothing is asked of the owner; the PR is
       # the thing to look at, so it is the link, and no log path sits above the fold.
@@ -2051,6 +2079,15 @@ run_daemon() {
 
 main() {
   parse_args "$@"
+  if [ "$RECOVER_SYSTEMD_SET" = 1 ]; then
+    if [ "$MANAGED_TICKS" != 1 ] || [ "$ONCE" != 1 ] || [ "$DRY_RUN" = 1 ]; then
+      echo "spawn.sh: --recover-systemd requires managed --once and cannot be a dry-run" >&2
+      return 78
+    fi
+    case "$RECOVER_SYSTEMD" in
+      *[!0-9a-f]*|'') echo "spawn.sh: invalid recovery generation" >&2; return 78 ;; esac
+    [ "${#RECOVER_SYSTEMD}" = 32 ] || { echo "spawn.sh: invalid recovery generation" >&2; return 78; }
+  fi
   if [ "$MANAGED_TICKS" = 1 ] && [ "$ONCE" != 1 ] && [ "$DRY_RUN" != 1 ]; then
     echo "spawn.sh: managed tick qualification requires --once; unattended deployment is not qualified" >&2
     return 78
@@ -2084,6 +2121,11 @@ print(format(seconds-10,".9g"))' \
     record_release
     # No standalone reconcile_stale_current call here either — tick_once's own top-of-poll
     # call covers this single iteration too.
+    if [ "$RECOVER_SYSTEMD_SET" = 1 ]; then
+      local recovery_rc=0
+      recover_managed_systemd "$RECOVER_SYSTEMD" || recovery_rc=$?
+      exit "$recovery_rc"
+    fi
     local rc=0
     tick_once || rc=$?
     exit "$rc"

@@ -120,8 +120,15 @@ parent PID and observed time are diagnostic evidence, not leases. Nothing expire
 from elapsed time or a missing connection. The private kernel lock is never
 unlinked. A helper killed before its terminal receipt requires actual ownership
 reconciliation; a free lock or missing leader does not prove escaped descendants
-stopped. Arbitrary detached/setsid workers and abrupt supervisor death still need a
-separately qualified containment/recovery arrangement.
+stopped. For a generation launched as the main process of the separately qualified
+transient user-systemd fixture, a trusted operator may run the guarded bounded
+spawner with `--once --recover-systemd <generation>`. The ledger first requires
+the pinned SIGKILL manager invocation and empty cgroup subtree; the spawner then
+reconciles the supervisor-origin terminal receipt against current board/PR state.
+Remote uncertainty returns 75 without an attempt, claim release or replacement
+worker, and an exact retry is idempotent. The recovery-only path never polls for
+new work. This remains explicit restricted-fixture recovery, not arbitrary
+detached-worker containment, a daemon, or automatic unattended dispatch.
 
 For a real failed terminal tick, an intent precedes updating the failure counter;
 retrying the same generation applies the same counter target. This bookkeeping is

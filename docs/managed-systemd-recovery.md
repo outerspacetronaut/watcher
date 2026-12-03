@@ -40,11 +40,20 @@ outcomes are explicitly `unknown`. It is never a fabricated model completion or
 evidence that a task succeeded. Recovery itself starts no model, changes no board,
 and applies no failure-counter update.
 
-The existing spawner can subsequently consume the terminal failure and independently
-inspect current board/PR state, apply its once-per-generation attempt intent, release
-a confirmed claim, and reconcile the generation. A separate later dispatch owns
-any further execution. The recovery action alone does not qualify that full
-board/spawner sequence or automatic unattended dispatch.
+The bounded spawner integrates that primitive through an explicit operator action:
+
+```bash
+WATCHER_MANAGED_TICKS=1 bin/spawn.sh --once --recover-systemd <generation>
+```
+
+It first creates or reuses the exact supervisor receipt, then uses the ordinary
+terminal path to independently inspect current board/PR state, apply the
+once-per-generation attempt intent, release a confirmed claim, and reconcile the
+generation. If remote state is unavailable, it returns resource deferral 75 and a
+later invocation retries bookkeeping against the same terminal generation. The
+recovery-only invocation never polls for new work or starts a replacement worker.
+A separate later dispatch owns any further execution. This explicit sequence does
+not qualify automatic unattended dispatch.
 
 `python3 bin/test-managed-tick.py` covers durable recovery transitions, original
 result preservation, identity changes, malformed evidence, live-owner rejection,

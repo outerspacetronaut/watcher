@@ -2473,6 +2473,140 @@ if [ "$RC" = 78 ] && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then 
 managed_fixture 951
 OUT="$(MANAGED_TIMEOUT_SEC=11.5 managed_run --dry-run 2>"$TMP/managed951.err")"; RC=$?
 if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q -- '--seconds 11.5' && printf '%s' "$OUT" | grep -q -- '--session-seconds 1.5' && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "fractional finite deadlines preserve the cleanup margin without starting work"; else flunk "fractional managed deadline" "$OUT $(cat "$TMP/managed951.err")"; fi
+# The durable recovery primitive has its manager-identity tests in test-managed-tick.py.
+# Here a deterministic ledger double lets the real spawner exercise the next layer:
+# explicit recovery, current remote-state readback, one attempt, and retry after a
+# board outage. It deliberately has no run action, so any backend launch fails red.
+managed_fixture 952
+generation=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mkdir -p "$STATE/execution" "$LOGS"
+python3 - "$STATE/execution/current.json" "$STATE/current" "$generation" "$LOGS/recovered-952.json" <<'PYRECOVERYSTATE'
+import json,sys
+record=dict(schema=1,generation=sys.argv[3],card='952',result=sys.argv[4],
+            phase='running',parent_pid=12345,queued_since='2026-12-03T00:00:00+00:00',
+            observed_at='2026-12-03T00:00:00+00:00')
+open(sys.argv[1],'w').write(json.dumps(record)+'\n')
+open(sys.argv[2],'w').write('952\n')
+PYRECOVERYSTATE
+cp "$MANAGED_RELEASE/bin/managed_tick.py" "$TMP/managed-tick-original"
+cat > "$MANAGED_RELEASE/bin/managed_tick.py" <<'RECOVERY_LEDGER'
+#!/usr/bin/env python3
+import hashlib,json,os,sys
+from pathlib import Path
+
+state=Path(sys.argv[sys.argv.index('--state')+1])
+action=sys.argv[sys.argv.index('--state')+2]
+args=sys.argv[sys.argv.index('--state')+3:]
+root=state/'execution'; path=root/'current.json'; current=state/'current'
+record=json.loads(path.read_text())
+
+def save():
+    path.write_text(json.dumps(record,sort_keys=True)+'\n')
+
+def emit(decision):
+    print(json.dumps(dict(decision=decision,**record)))
+
+if action == 'recover-systemd':
+    generation=args[0]
+    if generation != record['generation']:
+        raise SystemExit(75)
+    calls=root/'recovery-calls'
+    calls.write_text(str(int(calls.read_text())+1) if calls.exists() else '1')
+    if record['phase'] == 'running':
+        payload=dict(type='result',provider='systemd-supervisor',
+                     origin='supervisor-interruption',
+                     subtype='error_supervisor_interrupted',is_error=True,
+                     model_outcome='unknown',remote_outcome='unknown')
+        raw=(json.dumps(payload,sort_keys=True)+'\n').encode()
+        result=root/(generation+'.supervisor.json')
+        result.write_bytes(raw)
+        record.update(phase='terminal',rc=1,deferred=False,result=str(result),
+                      result_sha256=hashlib.sha256(raw).hexdigest())
+        save()
+    emit('reconciled' if record['phase']=='reconciled' else 'terminal')
+elif action == 'inspect':
+    if record['phase'] == 'terminal':
+        emit('terminal')
+    elif record['phase'] == 'reconciled':
+        emit('reconciled')
+    else:
+        raise SystemExit(75)
+elif action == 'attempt':
+    generation=args[0]
+    if generation != record['generation'] or record['phase'] != 'terminal':
+        raise SystemExit(75)
+    attempts=state/'attempts'; attempts.mkdir(exist_ok=True)
+    target=record.setdefault('attempt_target', int((attempts/record['card']).read_text())+1
+                             if (attempts/record['card']).exists() else 1)
+    (attempts/record['card']).write_text(str(target)+'\n')
+    save(); print(target)
+elif action == 'reconcile':
+    generation=args[0]
+    if generation != record['generation'] or record['phase'] not in ('terminal','reconciled'):
+        raise SystemExit(75)
+    record['phase']='reconciled'; save()
+    if current.exists(): current.unlink()
+    emit('reconciled')
+else:
+    raise SystemExit(99)
+RECOVERY_LEDGER
+chmod +x "$MANAGED_RELEASE/bin/managed_tick.py"
+
+BOARD_SHOW_FAIL=1
+managed_run --once --recover-systemd "$generation" >/dev/null 2>"$TMP/managed952-outage.err"; RC=$?
+if [ "$RC" = 75 ] && [ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json")" = terminal ] && [ ! -f "$STATE/attempts/952" ]; then
+  pass "explicit owner-death recovery retains terminal generation when remote state is unavailable"
+else
+  flunk "systemd recovery remote outage handling" "rc=$RC $(cat "$TMP/managed952-outage.err")"
+fi
+if not_grepped "claude -p /watch 952 " && not_grepped "board.py list"; then
+  pass "recovery-only invocation neither launches a worker nor polls for new work"
+else
+  flunk "recovery-only path started or polled for work" "$(cat "$TESTLOG")"
+fi
+
+BOARD_SHOW_FAIL=0
+GH_PR_LIST_FAIL=1
+mutation_before="$(grep -Ec 'board.py unclaim 952|gh issue comment 952|board.py notify 952' "$TESTLOG" || true)"
+managed_run --once --recover-systemd "$generation" >/dev/null 2>"$TMP/managed952-pr-outage.err"; RC=$?
+phase="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json")"
+mutation_after="$(grep -Ec 'board.py unclaim 952|gh issue comment 952|board.py notify 952' "$TESTLOG" || true)"
+if [ "$RC" = 75 ] && [ "$phase" = terminal ] && [ ! -f "$STATE/attempts/952" ] && [ "$mutation_before" = "$mutation_after" ]; then
+  pass "recovery defers before claim release or attempt when current PR state is unavailable"
+else
+  flunk "systemd recovery PR uncertainty handling" "rc=$RC phase=$phase mutations=$mutation_before/$mutation_after $(cat "$TMP/managed952-pr-outage.err")"
+fi
+
+GH_PR_LIST_FAIL=0
+managed_run --once --recover-systemd "$generation" >/dev/null 2>"$TMP/managed952-retry.err"; RC=$?
+phase="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json")"
+if [ "$RC" = 1 ] && [ "$phase" = reconciled ] && [ "$(cat "$STATE/attempts/952" 2>/dev/null)" = 1 ] && [ "$(cat "$STATE/execution/recovery-calls")" = 3 ]; then
+  pass "recovery retry reads current remote state, counts the exact failure once and reconciles"
+else
+  flunk "systemd recovery retry/reconciliation" "rc=$RC phase=$phase $(cat "$TMP/managed952-retry.err")"
+fi
+if [ "$(grep -c 'claude -p /watch 952 ' "$TESTLOG" || true)" = 0 ]; then
+  pass "successful recovery reconciliation still starts no replacement worker"
+else
+  flunk "recovery retry launched production" "$(cat "$TESTLOG")"
+fi
+
+managed_run --once --recover-systemd short >/dev/null 2>"$TMP/managed952-invalid.err"; RC=$?
+if [ "$RC" = 78 ] && [ "$(cat "$STATE/attempts/952" 2>/dev/null)" = 1 ]; then
+  pass "malformed recovery generation fails closed before touching reconciled state"
+else
+  flunk "malformed recovery generation accepted" "rc=$RC $(cat "$TMP/managed952-invalid.err")"
+fi
+log_before="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TESTLOG")"
+managed_run --once --recover-systemd "" >/dev/null 2>"$TMP/managed952-empty.err"; RC=$?
+log_after="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TESTLOG")"
+if [ "$RC" = 78 ] && [ "$log_before" = "$log_after" ] && [ "$(cat "$STATE/attempts/952" 2>/dev/null)" = 1 ]; then
+  pass "an explicitly empty recovery generation fails closed without polling or launching"
+else
+  flunk "empty recovery generation entered normal polling" "rc=$RC before=$log_before after=$log_after $(cat "$TMP/managed952-empty.err")"
+fi
+cp "$TMP/managed-tick-original" "$MANAGED_RELEASE/bin/managed_tick.py"
+
 unset CLAUDE_PROVIDER BOARD_UNCLAIM_MODE
 CLAUDE_SUBTYPE=success CLAUDE_RC=0 BOARD_SHOW_FAIL=0
 
