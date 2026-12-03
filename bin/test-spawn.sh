@@ -2352,7 +2352,7 @@ echo "Managed Codex terminal outcomes: deferral, remote uncertainty and exact ge
 # is byte-identical to the candidate, and a caller-selected legacy binary is ignored.
 MANAGED_RELEASE="$TMP/managed-release"
 mkdir -p "$MANAGED_RELEASE/bin"
-for managed_source in spawn.sh managed_tick.py codex_review_supervisor.py codex_review_request.py codex_review_git.py; do
+for managed_source in spawn.sh managed_tick.py managed_systemd.py codex_review_supervisor.py codex_review_request.py codex_review_git.py; do
   cp "$HERE/$managed_source" "$MANAGED_RELEASE/bin/$managed_source"
 done
 cp "$BIN/claude" "$MANAGED_RELEASE/bin/codex-runner.py"

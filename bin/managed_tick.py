@@ -20,6 +20,7 @@ import time
 import uuid
 
 from codex_review_supervisor import _capture, ReviewError
+from managed_systemd import SupervisorError, pin_owner, terminal_evidence
 
 LIMIT = 3 * 1024 * 1024
 
@@ -100,7 +101,7 @@ class Ledger:
             raise Uncertain('unsafe current-card marker')
         return self.current.read_text().strip()
 
-    def begin(self, card, result):
+    def begin(self, card, result, supervisor=None):
         previous = self.read()
         if self.current_card() is not None or (previous and previous['phase'] != 'reconciled'):
             raise Uncertain('previous execution has not been reconciled')
@@ -108,6 +109,8 @@ class Ledger:
         queued = previous.get('queued_since') if previous and previous['card'] == card and previous.get('deferred') else None
         record = dict(schema=1, generation=generation, card=card, result=str(Path(result).absolute()),
                       phase='running', parent_pid=os.getpid(), queued_since=queued or now(), observed_at=now())
+        if supervisor is not None:
+            record['supervisor'] = supervisor
         self.save(record)
         atomic(self.current, (card + '\n').encode())
         return record
@@ -179,13 +182,70 @@ class Ledger:
         atomic(path, (str(record['attempt_target']) + '\n').encode())
         return record['attempt_target']
 
+    def recover_systemd(self, generation):
+        record = self.read()
+        if not record or record['generation'] != generation:
+            raise Uncertain('stale recovery generation')
+        if record['phase'] in ('terminal', 'reconciled'):
+            if record.get('subtype') != 'error_supervisor_interrupted':
+                raise Uncertain('execution already has a different terminal outcome')
+            if record['phase'] == 'terminal':
+                self.outcome(record)
+            return self.inspect()
+        if record['phase'] not in ('running', 'uncertain', 'recovering'):
+            raise Uncertain('unsupported recovery phase')
+        if self.current_card() != record['card']:
+            raise Uncertain('recovery current card differs')
+        evidence = terminal_evidence(self.state, record.get('supervisor'))
+        destination = self.root / (generation + '.supervisor.json')
+        intent = record.get('recovery_intent')
+        if intent is None:
+            payload = dict(type='result', provider='systemd-supervisor',
+                           origin='supervisor-interruption', session_id='supervisor:' + generation,
+                           subtype='error_supervisor_interrupted', is_error=True,
+                           generation=generation, card=record['card'], evidence=evidence,
+                           model_outcome='unknown', remote_outcome='unknown',
+                           result='Owner interrupted; reconcile live board and PR state before retry.',
+                           observed_at=now())
+            intent = dict(result=str(destination), payload=payload)
+            record.update(phase='recovering', recovery_intent=intent, observed_at=now())
+            # Intent is durable before writing any receipt; it never grants success.
+            self.save(record)
+        if not isinstance(intent, dict) or not isinstance(intent.get('payload'), dict):
+            raise Uncertain('malformed recovery intent')
+        payload = intent['payload']
+        if (intent.get('result') != str(destination) or
+                payload.get('generation') != generation or payload.get('card') != record['card'] or
+                payload.get('provider') != 'systemd-supervisor' or
+                payload.get('origin') != 'supervisor-interruption' or
+                payload.get('subtype') != 'error_supervisor_interrupted' or
+                payload.get('is_error') is not True or payload.get('evidence') != evidence or
+                payload.get('model_outcome') != 'unknown' or payload.get('remote_outcome') != 'unknown'):
+            raise Uncertain('recovery intent identity or evidence changed')
+        raw = (json.dumps(payload, sort_keys=True) + '\n').encode()
+        if destination.is_symlink():
+            raise Uncertain('unsafe supervisor receipt')
+        if destination.exists():
+            if destination.read_bytes() != raw:
+                raise Uncertain('supervisor receipt changed')
+        else:
+            atomic(destination, raw)
+        record.update(phase='terminal', rc=1, subtype='error_supervisor_interrupted',
+                      deferred=False, backend_result=record['result'], result=str(destination),
+                      result_sha256=hashlib.sha256(raw).hexdigest(), observed_at=now())
+        self.save(record)
+        return self.inspect()
+
+
 
 def run_tick(ledger, args):
     if not re.fullmatch('[1-9][0-9]*', args.card) or not 0 < args.seconds <= 1800:
         raise ValueError('invalid card or bounded deadline')
     if not args.command or not Path(args.result).is_absolute():
         raise ValueError('trusted command and absolute result path required')
-    record = ledger.begin(args.card, args.result)
+    unit = getattr(args, 'systemd_unit', None)
+    supervisor = pin_owner(ledger.state, unit) if unit else None
+    record = ledger.begin(args.card, args.result, supervisor=supervisor)
     try:
         raw, rc = _capture(args.command, args.cwd, dict(os.environ), time.monotonic() + args.seconds,
                            max_stdout=LIMIT, accepted_statuses=(0, 1, 75), return_status=True)
@@ -213,6 +273,8 @@ def main():
     parser.add_argument('--state', required=True)
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('inspect')
+    recover = sub.add_parser('recover-systemd')
+    recover.add_argument('generation')
     reconcile = sub.add_parser('reconcile')
     reconcile.add_argument('generation')
     attempt = sub.add_parser('attempt')
@@ -222,6 +284,7 @@ def main():
     run.add_argument('--result', required=True)
     run.add_argument('--cwd', required=True)
     run.add_argument('--seconds', type=float, required=True)
+    run.add_argument('--systemd-unit')
     run.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
@@ -229,6 +292,9 @@ def main():
         with ledger.lock():
             if args.action == 'inspect':
                 print(json.dumps(ledger.inspect()))
+                return 0
+            if args.action == 'recover-systemd':
+                print(json.dumps(ledger.recover_systemd(args.generation)))
                 return 0
             if args.action == 'reconcile':
                 print(json.dumps(ledger.reconcile(args.generation)))
@@ -239,7 +305,7 @@ def main():
             if args.command and args.command[0] == '--':
                 args.command = args.command[1:]
             return run_tick(ledger, args)
-    except (Uncertain, ReviewError) as exc:
+    except (Uncertain, ReviewError, SupervisorError) as exc:
         print('managed-tick: ' + str(exc)[:512], file=sys.stderr)
         return 75
     except (OSError, ValueError) as exc:
