@@ -120,8 +120,12 @@ def descendant_rss(pid):
         except FileNotFoundError:
             # Threads may exit during observation. Retry the entire snapshot
             # finitely; persistent missing telemetry fails closed. No ownership
-            # is inferred or expired from this observation.
+            # is inferred or expired from this observation. Yield between
+            # snapshots so a retiring task can actually finish; three immediate
+            # reads can all hit the same /proc exit race. Missing telemetry is
+            # never treated as zero RSS, and total extra wait is at most20ms.
             if attempt==2:raise
+            time.sleep(.01)
 
 
 def host_main(binary, source, output, operation, width, height, settle, *, max_rss=1024*1024*1024):
@@ -173,3 +177,4 @@ if __name__=='__main__':
         sys.exit(child_main(binary,operation,int(w),int(h),float(settle)))
     _,binary,source,output,operation,w,h,settle=sys.argv
     sys.exit(host_main(binary,source,output,operation,int(w),int(h),float(settle)))
+

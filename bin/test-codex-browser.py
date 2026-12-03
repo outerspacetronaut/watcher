@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zlib
@@ -104,6 +105,43 @@ class BrowserTests(unittest.TestCase):
         with self.assertRaisesRegex(BrowserPipeError,'deadline'):self.parent.service()
         self.assertEqual(self.parent.pending,'b'*32)
         self.assertTrue((self.channel/'access.lock').exists())
+
+    def test_retiring_thread_telemetry_yields_before_fresh_snapshot(self):
+        # A real browser check hit ENOENT repeatedly while a child thread exited.
+        # Immediate retries observe the same retiring task; only a fresh scheduled
+        # snapshot may succeed. No missing telemetry is counted as zero RSS.
+        retired=[False]
+        def read(path, *args, **kwargs):
+            if path.name=='statm':return '100 2'
+            if not retired[0]:raise FileNotFoundError('retiring task/children')
+            return ''
+        def yield_to_exit(seconds):retired[0]=True
+        with patch('codex_browser_worker.Path.read_text',read), \
+             patch('codex_browser_worker.os.scandir') as scan, \
+             patch('codex_browser_worker.time.sleep',side_effect=yield_to_exit) as nap:
+            scan.return_value.__enter__.side_effect=lambda:iter([SimpleNamespace(path='/proc/123/task/123')])
+            self.assertEqual(descendant_rss(123),2*os.sysconf('SC_PAGE_SIZE'))
+            nap.assert_called_once_with(.01)
+            self.assertEqual(scan.call_count,2)
+
+    def test_persistent_missing_thread_telemetry_still_fails_closed(self):
+        def read(path,*args,**kwargs):
+            if path.name=='statm':return '100 2'
+            raise FileNotFoundError('persistent missing task/children')
+        with patch('codex_browser_worker.Path.read_text',read), \
+             patch('codex_browser_worker.os.scandir') as scan, \
+             patch('codex_browser_worker.time.sleep') as nap:
+            scan.return_value.__enter__.side_effect=lambda:iter([SimpleNamespace(path='/proc/123/task/123')])
+            with self.assertRaises(FileNotFoundError):descendant_rss(123)
+            self.assertEqual(scan.call_count,3)
+            self.assertEqual(nap.call_count,2)
+            self.assertTrue(all(c.args==(.01,) for c in nap.call_args_list))
+
+    def test_unreadable_memory_telemetry_is_not_retried_or_ignored(self):
+        with patch('codex_browser_worker.Path.read_text',side_effect=PermissionError('denied')), \
+             patch('codex_browser_worker.time.sleep') as nap:
+            with self.assertRaises(PermissionError):descendant_rss(123)
+            nap.assert_not_called()
 
     @unittest.skipUnless(HAS_CHILDREN,'Linux per-thread child telemetry required; native/CI qualification runs this')
     def test_memory_observation_includes_children_forked_by_nonleader_thread(self):
@@ -264,3 +302,4 @@ t=threading.Thread(target=work);t.start();t.join()
         with self.assertRaises(OSError):renderer(value,time.monotonic()+2,lambda:None)
 
 if __name__=='__main__':unittest.main()
+
