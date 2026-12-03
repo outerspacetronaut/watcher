@@ -1,123 +1,132 @@
-# Parent-side review bridge: staged implementation
+# Restricted parent-side review bridge
 
-The restricted live replay's source-changing case reached its PR and verification,
-then correctly refused to merge: the nested independent Codex reviewer could not
-initialize its native app-server runtime inside the builder's filesystem sandbox.
-Moving runtime log/database paths and using ephemeral mode did not fix startup.
-A separate read-only reviewer launched by the parent initialized and returned a
-verdict. That diagnostic was not injected into the failed replay.
+The bridge connects the reviewed request validator, private mailbox and fixed
+review supervisor to the Codex adapter. It is off by default. Explicit
+`WATCHER_CODEX_REVIEW_BRIDGE=1` enables it only for a disposable fixture whose
+explicitly configured
+`WATCHER_CODEX_REVIEW_ROOT` is that checkout's parent in temporary storage.
+The builder ignores user configuration and execpolicy rules, refuses project
+Codex configuration in the checkout/ancestors, excludes broad temporary-directory
+writes, and pins tool writes to that fixture and its Git metadata. Broad sandbox
+access is refused. This is not an
+unattended shared-host worker or a qualified recovery/failover arrangement.
 
-The intended repair starts the reviewer runtime from the parent while retaining
-read-only reviewer tools. It must not grant the builder broad home writes, a shell
-escape, a caller-selected command or a fabricated review receipt.
+The original code-changing live fixture reached verification but could not start
+its nested reviewer runtime inside the builder sandbox. A diagnostic reviewer
+started outside that sandbox. The integration routes the same helper call to its
+owning parent; it does not broaden the builder's home/runtime writes or substitute
+a diagnostic result for a real review. Actual live qualification must use the
+unchanged failing fixture and its genuine separate transcript and exact-head receipt.
 
-## Implemented, inactive component
+## Parent and helper lifecycle
 
-`bin/codex_review_request.py` validates an already bounded request byte snapshot.
-It has no CLI, filesystem reads, model calls, subprocesses or verdict generation.
-The current adapter does not import or activate it. Its offline suite is
-`python3 bin/test-codex-review-request.py`.
+1. The parent chooses an owned, private per-run mailbox inside the already-authorized
+   fixture root and starts one builder. It owns that process group across safe
+   stages and does not occupy a hardware-heavy slot for cloud inference.
+2. The builder calls the existing `--agent reviewer --context-file ...` helper.
+   With the parent channel present, the helper snapshots bounded context/images
+   using directory-relative, no-follow reads within the fixture. It initializes
+   no model runtime in the builder sandbox.
+3. The main-thread parent validates a request through `RequestWindow` and
+   `ReviewMailbox.receive_request`, including filename/run/request/role/commit
+   identities. Only fixed reviewer/usability operations are accepted; requests
+   supply no executable, model, environment, sandbox, shell or filesystem-read options.
+4. The parent starts its release's fixed adapter as a separate review operation.
+   Every parent agent executes from a private empty directory outside the fixture
+   and ignores user/project configuration. Agent tools remain read-only; usability
+   runs there with shell
+   tools disabled and only the ask, You get, SHA and supplied pictures.
+5. Clean exact Git HEAD is checked before and after review using a bounded,
+   configuration-free metadata snapshot and an inherited anchored worktree
+   descriptor. Repository hooks, filters, config includes, object alternates and
+   attributes overrides never configure parent Git. Git replacement objects are
+   disabled in both checks and the parent reviewer environment, so replacement
+   references cannot bind a verdict to a different source tree. Submodules, linked Git metadata
+   and metadata exceeding the documented bounds fail closed. The harness's
+   untracked prompt copies are allowed only when anchored regular files exactly
+   match the trusted release; every other dirty/untracked entry is rejected. The actual normalized
+   adapter/session/thread/transcript result is returned through an identity-bound
+   reply, and separate review identity is recorded in the builder transcript.
+   A blocking verdict remains blocking. Successful execution is not a clean review,
+   a merged workflow, a verified symptom or permission to deploy.
 
-`bin/codex_review_mailbox.py` now provides an inactive private filesystem exchange
-for these snapshots. It opens a parent-selected, owned mode700 directory without
-following its final component, pins a directory descriptor, and limits enumeration
-to 32 entries. Each request/reply has an exclusively created mode700 directory;
-an owned mode600 regular body must be complete before an empty ready marker is
-published. Partial/unready entries are not consumed. Bodies reject symlinks, FIFOs,
-multiple links, nonprivate permissions and oversize before reading, and are checked
-again for change during the bounded read. No existing message is overwritten.
+Contexts/images must be under the fixture root, outside the checkout. For bridge
+usability calls the context file is JSON with only `ask` and `you_get` strings;
+PNG screenshots are supplied with `--image`. All context remains untrusted data.
+A field whitelist cannot establish semantic absence of code or malicious instructions.
 
-The parent uses `receive_request(window)` to bind the filename to the validated
-request identity and finite protocol window. Replies carry run/request/role/commit
-identity and at most 256 KiB of opaque payload; mismatched envelopes are rejected.
-The transport does not interpret that payload as a verdict. It exposes no process,
-network, model, credential or caller-selected filesystem authority. Its 19-test
-offline suite is `python3 bin/test-codex-review-mailbox.py`.
+## Bounds and private evidence
 
-The root's ancestors must be trusted and chosen by the parent, not a request.
-Same-user processes can modify exchange files: mode700 is privacy from other users,
-not authentication against a malicious builder. Snapshot checks do not establish
-continuous immutability. Invalid/unreadable entries are consumed once per receiver,
-but unready entries can remain; the eventual parent must impose a finite polling
-deadline and error budget, without treating silence as proof of child termination.
-This exchange is transient coordination, not durable recovery or execution fencing.
+- Shared builder/review elapsed deadline: `WATCHER_CODEX_BRIDGE_SECONDS`, default
+  600 seconds. Individual review deadline: `WATCHER_CODEX_REVIEW_SECONDS`, default
+  300. Both are finite and at most 1800; the same absolute deadline and builder
+  cancellation apply to metadata snapshots, all Git checks and runtime capture
+  within the shared allowance. These are elapsed bounds, not Claude turn/dollar equivalents.
+- At most eight request attempts and four transport errors per parent. Unready
+  messages and retries never extend the deadline. One parent and review operation
+  are active; builder death cancels its review and review interruption aborts the
+  builder. No automatic owner expiry or transfer exists.
+- At most 32 mailbox entries, 12 MiB request wire, 64 KiB serialized context,
+  four PNGs of at most 2 MiB each and bounded dimensions. Replies carry at most
+  256 KiB of opaque data. Invalid/nonregular/symlink/multilink/nonprivate/changed
+  message files fail closed; a closed body precedes its empty ready marker.
+- Builder event lines are bounded to 1 MiB, total event input to 32 MiB, and each
+  bridge-enabled transcript to 32 MiB. Review stdout/stderr are bounded to
+  256/64 KiB. Identity checks have bounded output and five-second timeouts.
+- Parent Git metadata is bounded to 16 MiB per file, 128 MiB total, 4096 entries
+  and 16 nested directories. Snapshot construction also shares the deadline.
+  Role/command contracts use anchored no-follow reads, are regular single-link
+  owned files and are limited to 64 KiB; unsafe overrides fail before model startup.
+- Mailbox mode700 and message/transcript mode600 provide privacy from other users.
+  They do not authenticate against a malicious same-user builder. Parent-selected
+  root ancestors must be trusted; no network listener or arbitrary command bridge
+  is exposed.
+- Bounded mailbox evidence stays with the disposable fixture. The parent never
+  recursively removes a mutable mailbox pathname. The qualified outer harness
+  retains/cleans its fixture explicitly, after actual worker reconciliation.
 
-`bin/codex_review_supervisor.py` adds an inactive synchronous parent-side execution
-operation. Its default launcher is the release's fixed `codex-runner.py --agent`
-helper, which selects read-only review tools. Only trusted parent configuration can
-choose a launcher, environment or finite timeout; these are not request fields.
-The supervisor strips inherited API-key variables and review-channel variables,
-snapshots context/screenshots into private temporary files, checks clean exact Git
-HEAD before and after, and rejects missing/failed/malformed/wrong-head results.
-It returns the actual normalized adapter result, including a blocking verdict
-unchanged. Successful model execution never means a clean review or permission to
-merge. The parent must preserve its actual transcript and apply the existing gates.
+SIGINT/TERM are recorded safely across child creation/ownership assignment.
+Normal cancellation, timeout, closed pipes and ordinary descendants are cleaned
+with TERM/KILL while the leader remains unreaped, preserving PID identity.
+Platforms without non-reaping POSIX child observation fail before launching.
+Uncertain cleanup retains evidence; it never means permission for a second executor.
 
-The review process receives a private process group with bounded stdout (256 KiB),
-stderr (64 KiB) and elapsed runtime (at most 30 minutes). Git identity checks also
-have bounded output and five-second deadlines. The owning main thread handles
-SIGINT/TERM, cleans ordinary descendants with TERM/KILL, and restores handlers.
-The leader remains unreaped until group cleanup so its PID cannot be reused.
-Tests exercise actual subprocesses, ignoring children, closed pipes and parent
-termination, plus disposable Git changes and controlled adapter failures. Run
-`python3 bin/test-codex-review-supervisor.py` (14 tests). An independent review
-reproduced a signal between actual child creation and assignment to the parent.
-Signals now record a pending interruption instead of raising during launch; after
-ownership is recorded, execution stops through the cleanup path. A deterministic
-regression exercises that exact window with an actual child. Platforms without
-non-reaping POSIX child observation fail before launching a worker.
+Parent SIGKILL, daemon/setsid escape and forced owner death still require qualified
+external isolation/supervision. Same-user authenticity is not a new security boundary.
+Neither ordinary-signal tests nor a fixture passing establishes unattended recovery.
+Retain all independent-review, CI, exact-head receipt, replay and deployment gates.
 
-This is not an owner-death or hostile-process containment mechanism: SIGKILL of
-the parent, descendants escaping with setsid/daemonization, forced owner death
-and externally interrupted cleanup still require qualified external supervision.
-It must not be used for broad shared-host execution or claimed as unattended
-recovery. No real Codex model trial runs in these tests, and they do not reproduce
-the builder's actual native-runtime filesystem failure. The adapter/broker does
-not invoke this operation yet; restricted integration remains unqualified.
+## Verification
 
-Protocol version 1 accepts only:
+The offline suites exercise actual disposable Git and process/filesystem behavior
+with a controlled Codex executable, without model calls or network:
 
-- Parent-generated run identity and unique request identity (32 lowercase hex).
-- `reviewer` or `usability` role and a full lowercase 40-character commit SHA.
-- Reviewer context as `{"text": "..."}`; usability context as `{"ask": "...",
-  "you_get": "..."}` with one to four inline base64 PNG screenshots.
-- Bounded UTF-8 text and immutable screenshot bytes, without file paths or executable,
-  model, environment, shell or sandbox options. Unknown/duplicate fields fail closed.
+```bash
+python3 bin/test-codex-review-request.py
+python3 bin/test-codex-review-mailbox.py
+python3 bin/test-codex-review-supervisor.py
+python3 bin/test-codex-review-bridge.py
+python3 bin/test-codex-runner.py
+```
 
-Wire input is at most 12 MiB, serialized context 64 KiB and each screenshot 2 MiB.
-PNG header dimensions are bounded to 8192 per axis and 16,777,216 pixels. Header
-checks are not a complete image decoder; malformed screenshots must fail the later
-runtime. A parent-owned request window permits eight attempts within 30 minutes;
-invalid and duplicate attempts consume capacity and no retry extends the deadline.
-It is single-owner state, not a concurrency lock or hardware admission mechanism.
+The integrated regression demonstrates controlled nested startup failure without
+routing and success through the real helper/parent path, plus picture-only review,
+wrong-head/failed/timed-out results, malformed-request exhaustion, shared deadline,
+parent interruption, builder death, input bounds and evidence retention. It does
+not prove actual native Codex sandbox startup or model workflow compliance.
 
-Context text remains untrusted data. Whitelisting its fields cannot establish that
-an ask contains no hidden code or malicious instructions. A commit string establishes
-neither current checkout identity nor that a model reviewed it. No receipt or merge
-decision may be derived from acceptance by this module.
+Independent reviews found two concrete cleanup hazards while implementing this
+path: a signal between child creation and assignment, and a pathname replacement
+between identity check and recursive cleanup. Pending interruption is now raised
+only after ownership is established, and the parent retains mailbox evidence
+instead of recursively deleting a builder-writable pathname. Deterministic tests
+cover both. Review also exposed executable repository configuration in parent Git
+and symlinked role-contract reads. Config-free anchored Git views, bounded contract
+reads, private review working directories, and hook/filter/override regressions
+close those paths. EOF no longer spins while a still-running builder owns its slot.
+Independent review remains required on the exact integrated head.
 
-## Required before activation
-
-1. Integrate the inactive mailbox with a parent-generated per-run root inside the
-   authorized fixture/workspace scope. Bound polling and transport-error attempts;
-   reconcile all children before cleanup. Never reuse a mailbox for another owner
-   or expose a network listener or arbitrary filesystem reads/writes.
-2. Bind one owner to the builder lifecycle and existing project lock. Reconcile the
-   actual checkout HEAD against the requested commit before and after review, and
-   reject stale responses or replayed identities. Do not infer ownership expiry.
-3. Integrate the fixed supervisor operation into the owning parent loop. Keep
-   builder request channels out of reviewer children, preserve existing role
-   contracts/read-only tools and picture-only usability isolation. Bound all polls
-   and transport errors; manage one actual worker and do not infer ownership expiry.
-4. Bound output, request processing, execution time and cleanup. Exercise actual
-   process-tree termination, parent interruption and uncertain outcomes. Keep
-   runtime/transcript identity tied to the requested role, run, request and commit.
-5. Reproduce nested startup failure offline, then prove parent startup through a
-   controlled executable. Reject missing/failed/malformed results; never synthesize
-   a verdict or substitute an old transcript. Independent review remains required.
-6. Only after integration and independent review, rerun the unchanged failing
-   `unrecorded-dependency` live fixture and inspect the separate review transcript
-   and exact-head receipt. All retained provider-cap/replay/CI/deployment gates remain.
-
-These staged components do not repair live reviewer startup by themselves or qualify
-full GPT replay, real scoped GitHub execution or unattended operation.
+The live replay's three Claude-cap cases still require principled Codex semantics;
+do not silently zero their caps, skip them or weaken their assertions. Qualify the
+unchanged code-changing fixture, actual review provenance and remaining full replay,
+then scoped real GitHub execution and isolated bounded recovery before deployment.

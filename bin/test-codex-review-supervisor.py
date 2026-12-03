@@ -24,6 +24,7 @@ sha=context.splitlines()[0].split(': ')[1]
 assert '--output-format' in args
 assert 'OPENAI_API_KEY' not in os.environ and 'CODEX_API_KEY' not in os.environ
 assert not any(k.startswith('WATCHER_REVIEW_') for k in os.environ)
+assert os.environ.get('GIT_NO_REPLACE_OBJECTS')=='1'
 mode=os.environ.get('FAKE_MODE','ok')
 if mode=='startup':
  print('failed to initialize in-process app-server client: Read-only file system',file=sys.stderr);sys.exit(30)
@@ -192,6 +193,95 @@ class Reviews(unittest.TestCase):
                 if proc.returncode is None:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
+
+    def test_repository_fsmonitor_config_never_executes_in_parent(self):
+        hook=self.root/'unsafe-hook'
+        hook.write_text('#!/bin/sh\ntouch "'+str(self.pidfile)+'"\n')
+        hook.chmod(0o755)
+        self.git('config','core.fsmonitor',str(hook))
+        self.assertEqual(self.run_review()['commit'],self.sha)
+        self.assertFalse(self.pidfile.exists())
+
+    def test_clean_filter_cannot_execute_or_hide_dirty_source(self):
+        (self.checkout/'tracked.txt').write_text('original\n')
+        (self.checkout/'.gitattributes').write_text('tracked.txt filter=untrusted\n')
+        self.git('add','.');self.git('commit','-qm','tracked source')
+        self.sha=self.git('rev-parse','HEAD').strip()
+        self.request=protocol.ReviewRequest(**dict(self.request.__dict__,commit=self.sha))
+        hook=self.root/'unsafe-filter'
+        hook.write_text('#!/bin/sh\ntouch "'+str(self.pidfile)+'"\nprintf "original\\n"\n')
+        hook.chmod(0o755)
+        self.git('config','filter.untrusted.clean',str(hook))
+        (self.checkout/'tracked.txt').write_text('modified source\n')
+        with self.assertRaisesRegex(supervisor.ReviewError,'uncommitted'):
+            self.run_review()
+        self.assertFalse(self.pidfile.exists())
+
+    def test_replace_refs_cannot_bind_review_to_different_source_tree(self):
+        source=self.checkout/'source.txt';source.write_text('submitted source\n')
+        self.git('add','.');self.git('commit','-qm','submitted tree')
+        self.sha=self.git('rev-parse','HEAD').strip()
+        self.request=protocol.ReviewRequest(**dict(self.request.__dict__,commit=self.sha))
+        source.write_text('substituted source\n')
+        self.git('add','.');self.git('commit','-qm','replacement tree')
+        replacement=self.git('rev-parse','HEAD').strip()
+        self.git('update-ref','HEAD',self.sha)
+        self.git('replace',self.sha,replacement)
+        self.assertEqual(self.git('status','--porcelain'),'')
+        with self.assertRaisesRegex(supervisor.ReviewError,'uncommitted'):
+            self.run_review()
+
+    def test_linked_metadata_and_gitlink_fixtures_fail_closed(self):
+        original=self.checkout/'.git';saved=self.root/'saved-git'
+        original.rename(saved);original.symlink_to(saved,target_is_directory=True)
+        with self.assertRaises(supervisor.ReviewError):self.run_review()
+        original.unlink();saved.rename(original)
+        self.git('update-index','--add','--cacheinfo','160000,'+self.sha+',submodule')
+        self.git('commit','-qm','gitlink')
+        sha=self.git('rev-parse','HEAD').strip()
+        request=protocol.ReviewRequest(**dict(self.request.__dict__,commit=sha))
+        with self.assertRaises(supervisor.ReviewError):
+            supervisor.execute_review(request,self.checkout,launcher=self.launcher,parent_env=self.env)
+
+    def test_only_exact_trusted_regular_prompt_copies_are_allowed(self):
+        home=self.root/'release';(home/'agents').mkdir(parents=True)
+        (home/'agents/reviewer.md').write_text('Trusted reviewer contract')
+        directory=self.checkout/'.claude/agents';directory.mkdir(parents=True)
+        prompt=directory/'reviewer.md';prompt.write_text('Trusted reviewer contract')
+        with mock.patch.dict(self.env,{'WATCHER_HOME':str(home)}):
+            self.assertEqual(self.run_review()['commit'],self.sha)
+            prompt.write_text('Modified review contract')
+            with self.assertRaisesRegex(supervisor.ReviewError,'prompt copies'):self.run_review()
+            prompt.unlink();prompt.symlink_to(home/'agents/reviewer.md')
+            with self.assertRaisesRegex(supervisor.ReviewError,'prompt copies'):self.run_review()
+            prompt.unlink();prompt.write_text('Trusted reviewer contract')
+            (directory/'unrelated.txt').write_text('preserve')
+            with self.assertRaisesRegex(supervisor.ReviewError,'uncommitted'):self.run_review()
+
+    def slow_git(self):
+        directory=self.root/'slow-bin';directory.mkdir()
+        executable=directory/'git'
+        executable.write_text('#!'+sys.executable+'\nimport os,pathlib,time\npathlib.Path('+repr(str(self.pidfile))+').write_text(str(os.getpid()))\ntime.sleep(5)\n')
+        executable.chmod(0o755)
+        return str(directory)+os.pathsep+os.environ.get('PATH','')
+
+    def test_git_identity_checks_share_the_actual_review_deadline(self):
+        path=self.slow_git();started=time.monotonic()
+        with mock.patch.dict(os.environ,{'PATH':path}):
+            with self.assertRaises(supervisor.ReviewError):self.run_review(timeout=.2)
+        self.assertLess(time.monotonic()-started,1.5)
+        self.assertTrue(self.pidfile.exists());self.stopped(int(self.pidfile.read_text()))
+
+    def test_builder_cancellation_interrupts_slow_git_check(self):
+        path=self.slow_git();started=time.monotonic()
+        def cancelled():
+            if self.pidfile.exists():raise InterruptedError('owning builder exited')
+        with mock.patch.dict(os.environ,{'PATH':path}):
+            with self.assertRaisesRegex(InterruptedError,'builder exited'):
+                supervisor.execute_review(self.request,self.checkout,launcher=self.launcher,
+                    parent_env=self.env,timeout=3,cancel=cancelled)
+        self.assertLess(time.monotonic()-started,1.5)
+        self.stopped(int(self.pidfile.read_text()))
 
 
 if __name__ == '__main__':

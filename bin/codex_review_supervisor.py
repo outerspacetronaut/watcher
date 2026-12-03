@@ -1,4 +1,4 @@
-"""Inactive fixed-role parent review execution; no adapter/broker activation.
+"""Fixed-role parent review execution for the opt-in disposable bridge.
 
 Only a trusted parent supplies the checkout, launcher, environment and deadline.
 Requests supply no command/configuration authority. Run on the owning main thread.
@@ -20,6 +20,7 @@ import threading
 import time
 
 from codex_review_request import ReviewRequest
+from codex_review_git import git_view, private_root, bounded_file
 
 
 HERE = Path(__file__).resolve().parent
@@ -31,20 +32,48 @@ class ReviewError(RuntimeError):
     pass
 
 
-def _git(checkout, args):
+class ReviewInterrupted(ReviewError):
+    def __init__(self, signum):
+        self.signum = signum
+        super().__init__('review interrupted by signal %s' % signum)
+
+
+def _git(checkout, args, deadline=None, cancel=None):
     try:
-        output = _capture(['git', '--no-optional-locks', '-C', str(checkout), *args],
-                          checkout, dict(os.environ), time.monotonic() + 5)
-    except (OSError, subprocess.SubprocessError, ReviewError) as exc:
+        end = time.monotonic() + 5
+        if deadline is not None:
+            end = min(end, deadline)
+        with git_view(checkout,end,cancel) as (command,env,descriptors):
+            if args and args[0]=='status':
+                index = _capture(command+['ls-files','--stage'],checkout,env,end,cancel=cancel,pass_fds=descriptors)
+                if any(line.startswith(b'160000 ') for line in index.splitlines()):
+                    raise ReviewError('submodule fixtures require separate qualification')
+            output = _capture(command+args,checkout,env,end,cancel=cancel,pass_fds=descriptors)
+    except (ReviewInterrupted, InterruptedError):
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError, ReviewError) as exc:
         raise ReviewError('cannot verify checkout identity') from exc
     return output.decode('utf-8').strip()
 
 
-def _checkout(checkout, commit):
-    if _git(checkout, ['rev-parse', '--verify', 'HEAD']) != commit:
+def _checkout(checkout, commit, deadline, cancel, home=None):
+    if _git(checkout, ['rev-parse', '--verify', 'HEAD'], deadline, cancel) != commit:
         raise ReviewError('checkout HEAD differs from requested commit')
-    if _git(checkout, ['status', '--porcelain', '--untracked-files=normal']):
-        raise ReviewError('review checkout has uncommitted work')
+    status = _git(checkout, ['status', '--porcelain', '--untracked-files=all', '-z'], deadline, cancel)
+    # The retained harness copies this exact release's prompts into .claude. Only
+    # byte-identical, anchored regular copies may coexist with a clean review.
+    # Never ignore a directory or trust an arbitrary untracked project override.
+    for entry in filter(None, status.split('\0')):
+        match = re.fullmatch(r'\?\? \.claude/(agents|commands)/([A-Za-z0-9_-]+\.md)', entry)
+        if match is None or home is None:
+            raise ReviewError('review checkout has uncommitted work')
+        try:
+            source = bounded_file(checkout/entry[3:], checkout, 64*1024)
+            trusted = bounded_file(home/match[1]/match[2], home, 64*1024)
+            if source != trusted:
+                raise ValueError('modified release prompt')
+        except (OSError, ValueError) as exc:
+            raise ReviewError('review checkout has uncommitted or unsafe prompt copies') from exc
 
 
 def _stop(proc):
@@ -69,7 +98,7 @@ def _stop(proc):
     proc.wait(timeout=5)
 
 
-def _capture(command, cwd, env, deadline):
+def _capture(command, cwd, env, deadline, cancel=None, pass_fds=()):
     if not all(hasattr(os, key) for key in ('waitid', 'WNOWAIT', 'WEXITED', 'WNOHANG', 'P_PID', 'CLD_EXITED')):
         raise ReviewError('platform lacks non-reaping child supervision')
     proc = None
@@ -84,13 +113,18 @@ def _capture(command, cwd, env, deadline):
         pending_signal[0] = signum
     def check_signal():
         if pending_signal[0] is not None:
-            raise ReviewError('review interrupted by signal %s' % pending_signal[0])
+            raise ReviewInterrupted(pending_signal[0])
+        if cancel is not None:
+            cancel()
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, interrupted)
+        check_signal()
+        if time.monotonic() >= deadline:
+            raise ReviewError('review deadline exceeded')
         proc = subprocess.Popen(command, cwd=cwd, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
+                                stderr=subprocess.PIPE, start_new_session=True,pass_fds=pass_fds)
         check_signal()
         with selectors.DefaultSelector() as selector:
             for label, stream in [('stdout', proc.stdout), ('stderr', proc.stderr)]:
@@ -142,13 +176,13 @@ def _capture(command, cwd, env, deadline):
     return wire
 
 
-def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=None):
+def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=None, cancel=None):
     """Return a genuine completed adapter result or raise; never invent a verdict.
 
     launcher is an explicit trusted-parent/test seam, never a request field. The
     default is this release's fixed adapter, which forces agent tools read-only.
-    This call is synchronous. The future owner loop must also bound mailbox polls,
-    invalid transport attempts and builder lifecycle; no broker runs here yet.
+    This call is synchronous. The owning bridge separately bounds mailbox polls,
+    invalid transport attempts and builder lifecycle.
     """
     if threading.current_thread() is not threading.main_thread():
         raise ReviewError('review supervisor requires owning main thread')
@@ -158,14 +192,17 @@ def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 1800:
         raise ReviewError('invalid finite review timeout')
     checkout = Path(checkout).resolve()
-    _checkout(checkout, request.commit)
+    deadline = time.monotonic() + timeout
     env = dict(os.environ if parent_env is None else parent_env)
+    home = Path(env.get('WATCHER_HOME', str(HERE.parent))).resolve()
+    _checkout(checkout, request.commit, deadline, cancel, home)
     for key in list(env):
         if key.startswith('WATCHER_REVIEW_') or key in ('OPENAI_API_KEY', 'CODEX_API_KEY'):
             env.pop(key)
+    env['GIT_NO_REPLACE_OBJECTS']='1'
     # Preserve the already-authorized account/runtime selection in the parent's
     # environment. No authentication data are copied into request/temp files.
-    with tempfile.TemporaryDirectory(prefix='watcher-parent-review-') as directory:
+    with tempfile.TemporaryDirectory(prefix='context-',dir=private_root()) as directory:
         root = Path(directory)
         context = root / 'context.txt'
         context.write_text('Requested exact commit: %s\n%s' % (request.commit, request.context))
@@ -177,8 +214,8 @@ def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=
             path.write_bytes(image)
             path.chmod(0o600)
             command += ['--image', str(path)]
-        wire = _capture(command, checkout, env, time.monotonic() + timeout)
-    _checkout(checkout, request.commit)
+        wire = _capture(command, checkout, env, deadline, cancel=cancel)
+    _checkout(checkout, request.commit, deadline, cancel, home)
     def strict(pairs):
         result = {}
         for key, value in pairs:

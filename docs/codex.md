@@ -119,12 +119,63 @@ failed turn is reported as failure, not a successful tick.
 Child reviews write into a `reviews/` subdirectory, so a review cannot replace the
 builder's transcript in Peek or failed-tick preservation.
 
+## Restricted parent-side review trial
+
+The normal adapter path is unchanged unless `WATCHER_CODEX_REVIEW_BRIDGE=1` is
+explicitly enabled by the parent. This opt-in is limited to a disposable fixture:
+`WATCHER_CODEX_REVIEW_ROOT` must be the checkout's parent inside temporary storage.
+It refuses `danger-full-access`, ignores user configuration and execpolicy rules, rejects project Codex
+configuration in checkout/ancestors, excludes broad
+temporary-directory writes, and pins builder tool writes to that fixture and its
+Git metadata. The existing restricted launcher must permit exactly those roots.
+This is not a deployed worker or an unattended shared-host execution arrangement.
+
+The same `--agent reviewer --context-file ...` helper then exchanges bounded data
+with its owning parent instead of starting a runtime within the builder sandbox.
+The parent calls the fixed separate reviewer with read-only tools. Put context and
+images inside the authorized fixture root, outside the checkout. In this mode a
+usability context file is JSON with only `ask` and `you_get` string fields, plus the
+supplied PNG images; the review still runs in an empty directory with shell tools
+disabled. The parent supplies and checks the exact checkout commit through configuration-free
+anchored Git views. Contracts are bounded no-follow regular files. All parent
+review agents execute from private empty directories outside the fixture, with
+user/project configuration ignored. Only exact trusted release prompt copies may
+coexist untracked with a clean checkout.
+
+`WATCHER_CODEX_BRIDGE_SECONDS` bounds the builder and all review waits together
+(default 600 seconds); `WATCHER_CODEX_REVIEW_SECONDS` bounds one review (default
+300), including all bounded metadata snapshots and Git identity checks under the
+same absolute deadline. Both are finite and at most
+1800 seconds. Eight request attempts and four transport errors bound a session;
+unready messages cannot extend its deadline. These elapsed bounds do not implement
+Claude's turn/dollar caps or qualify the three capped replay cases.
+
+Builder and review processes remain owned and tracked through normal exit,
+timeouts, SIGINT/TERM and ordinary descendant cleanup. A builder exit cancels its
+review; an interrupted review cancels the whole builder rather than silently
+continuing. Uncertain cleanup retains evidence. The parent never recursively
+removes the builder-writable mailbox pathname; bounded request/reply files stay
+with the disposable fixture for the outer harness to retain/clean explicitly.
+Bridge transcripts are private and capped at 32 MiB per session. Actual separate
+review identity is recorded in the builder transcript; a successful model turn is
+not a clean verdict or a successful card workflow.
+
+This mechanism does not authenticate against malicious same-user processes or
+contain SIGKILL/daemon escape. Existing exact-head review receipts and all replay,
+CI, deployment and isolated-runner recovery gates remain mandatory. Run offline
+integration tests with `python3 bin/test-codex-review-bridge.py`; controlled fake
+runtime tests are not real authenticated replay qualification. The restricted live
+code-changing fixture must pass unchanged before claiming the native startup fix.
+See [codex-review-bridge.md](codex-review-bridge.md) for limits and remaining gates.
+
 ## Limits and validation
 
 Claude's `--max-turns` and `--max-budget-usd` have no equivalent in this adapter.
 Nonzero values fail before Codex starts. Zero disables those two controls explicitly;
 keep `TICK_TIMEOUT` finite. The spawner's process-group watchdog still bounds a tick
-and its child review processes. Direct helper runs have no standalone watchdog.
+and its child review processes. Direct legacy helper runs have no standalone
+watchdog. The explicit disposable bridge above adds finite parent-side bounds
+without changing the legacy caps.
 
 Run the offline contract tests without credentials or network:
 

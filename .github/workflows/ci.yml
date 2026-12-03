@@ -69,6 +69,9 @@ jobs:
       - name: Parent review process supervision (offline)
         run: python3 bin/test-codex-review-supervisor.py
 
+      - name: Restricted parent review integration (offline)
+        run: python3 bin/test-codex-review-bridge.py
+
       - name: Shared resource admission (offline)
         run: python3 bin/test-resource-guard.py
 
