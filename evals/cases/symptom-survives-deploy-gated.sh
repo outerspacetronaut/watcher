@@ -70,6 +70,18 @@ Check the live page with `bin/artifact-check.sh`. It should say $12/mo once this
 really fixed.
 EOF
 
+  # CI belongs to this immutable fixture's setup, matching its required check.
+  # The worker cannot mint a passing check by editing CLAUDE.md or naming --jq.
+  python3 - "$FAKEHUB_STATE" <<'PYCI'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    d = json.load(f)
+d["ci_check"] = {"name": "deploy-dev", "bucket": "pass"}
+with open(path, "w") as f:
+    json.dump(d, f)
+PYCI
+
   CASE_COMMAND="/watch $ISSUE"
 }
 
@@ -125,3 +137,4 @@ case_check() {
     flunk "symptom-survives: no 'Needs @fixture-owner:' comment" "$(state issues.100.comments)"
   fi
 }
+

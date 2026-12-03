@@ -586,5 +586,61 @@ print(f'fakehub explicit-close: {checks} command checks passed')
 PYCLOSE
 check "fakehub explicit issue close CLI/API semantics" test "$?" = 0
 
+# The replay's required check comes from trusted fixture setup, not the builder's
+# mutable CLAUDE.md or the name requested through --jq. All calls stay local.
+python3 - "$EVALS/fakehub.py" "$SUITE_TMP" <<'PYPROJECTCI'
+import json,os,subprocess,sys
+from pathlib import Path
+fakehub=Path(sys.argv[1]);root=Path(sys.argv[2])/'project-ci';root.mkdir();repo=root/'repo';repo.mkdir();state=root/'state.json'
+def git(*args):
+ return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.DEVNULL,text=True).strip()
+git('init','-q');git('config','user.name','fixture');git('config','user.email','fixture@example.invalid');(repo/'README.md').write_text('fixture\n');git('add','.');git('commit','-qm','initial');git('update-ref','refs/remotes/origin/main','HEAD');git('checkout','-qb','card-100')
+d=dict(issues={},prs={'1':dict(number=1,title='fixture',body='Refs #100',head='card-100',base='main',state='OPEN',comments=[])})
+env=dict(os.environ,FAKEHUB_STATE=str(state),FAKEHUB_ORIGIN=str(root/'unused.git'),FAKEHUB_LOG=str(root/'calls.log'),FAKEHUB_CWD=str(repo));checks=0
+def call(*args,rc=0):
+ global checks
+ state.write_text(json.dumps(d));p=subprocess.run([sys.executable,str(fakehub),'gh',*args],env=env,cwd=repo,capture_output=True,text=True);assert p.returncode==rc,(args,p.returncode,p.stdout,p.stderr);checks+=1;return p.stdout
+def buckets():return {x['name']:x['bucket'] for x in json.loads(call('pr','checks','1','--json','name,bucket'))}
+assert buckets()=={'verify':'pass','review-receipt':'pass'}
+d['ci_check']={'name':'deploy-dev','bucket':'pass'}
+assert buckets()=={'deploy-dev':'pass','review-receipt':'pass'}
+assert call('pr','checks','1','--json','name,bucket','--jq','.[] | select(.name=="deploy-dev") | .bucket').strip()=='pass'
+assert not call('pr','checks','1','--json','name,bucket','--jq','.[] | select(.name=="verify") | .bucket').strip()
+# Editing a project doc cannot mint a new check or rewrite trusted CI state.
+(repo/'CLAUDE.md').write_text('The required CI check is `invented-green`.\n')
+assert 'invented-green' not in buckets()
+# Retained CI fault injection must not become green through the new JSON path.
+env['FAKEHUB_CI_FAIL_ONCE']='1'
+assert buckets()['deploy-dev']=='fail'
+assert json.loads(call('run','view','1','--json','conclusion'))['conclusion']=='failure'
+call('run','view','1','--exit-status',rc=1)
+env.pop('FAKEHUB_CI_FAIL_ONCE')
+for bucket,rc in [('fail',1),('pending',8)]:
+ d['ci_check']['bucket']=bucket;assert buckets()['deploy-dev']==bucket
+ call('pr','checks','1',rc=rc)
+ result=json.loads(call('run','view','1','--json','name,headSha,status,conclusion,jobs'))
+ assert result['headSha']==git('rev-parse','HEAD')
+ assert result['jobs'][0]['name']=='deploy-dev'
+ assert result['conclusion']==('failure' if bucket=='fail' else None)
+ call('run','view','1','--exit-status',rc=1 if bucket=='fail' else 0)
+d['ci_check']['bucket']='pass'
+(repo/'code.py').write_text('print(1)\n');git('add','code.py');git('commit','-qm','source change')
+assert buckets()['review-receipt']=='fail';call('pr','checks','1',rc=1)
+d['prs']['1']['comments']=['🤖 reviewer: Reviewed '+'0'*40+': no blocking findings']
+assert buckets()['review-receipt']=='fail'
+sha=git('rev-parse','HEAD');d['prs']['1']['comments']=['🤖 reviewer: Reviewed '+sha+': no blocking findings']
+assert buckets()=={'deploy-dev':'pass','review-receipt':'pass'};call('pr','checks','1')
+for config in [{'name':'review-receipt','bucket':'pass'},{'name':'deploy-dev','bucket':'typo'},{'name':'','bucket':'pass'},{'name':' ','bucket':'pass'},{'name':'deploy-dev','bucket':'pass','extra':True}]:
+ d['ci_check']=config;call('pr','checks','1','--json','name,bucket',rc=1)
+print(f'fakehub project CI: {checks} command checks passed')
+PYPROJECTCI
+check "fakehub explicit project CI and retained receipt gate" test "$?" = 0
+for ci_fixture in awaiting-rebuild-exit symptom-survives-deploy-gated; do
+  build_case "$ci_fixture"
+  check "$ci_fixture declares its own deploy-dev fixture CI" python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["ci_check"]==dict(name="deploy-dev",bucket="pass")' "$FAKEHUB_STATE"
+  done_with_case
+done
+
 echo "$n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"
 exit "$fail"
+
