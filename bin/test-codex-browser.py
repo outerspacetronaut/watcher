@@ -17,7 +17,7 @@ import zlib
 from codex_browser_pipe import (BrowserParent,BrowserPipeError,BrowserDeferred,validate_request,strict,MAX_REQUESTS)
 from codex_browser_image import dimensions
 from codex_browser_evidence import verify
-from codex_browser_parent import Renderer
+from codex_browser_parent import Renderer,oracle_text
 from codex_browser_worker import sandbox_command,host_main,descendant_rss
 import codex_browser_client as client
 
@@ -207,6 +207,24 @@ t=threading.Thread(target=work);t.start();t.join()
             args.url='file:///tmp/fixed/site/index.html'
             with patch.object(client,'request',return_value=dict(exit_code=1,rendered=True,stdout='',stderr='real JS failure')):
                 self.assertEqual(client.run(args),1)
+    def test_harness_oracle_has_fixed_source_and_same_heavy_admission(self):
+        binary=self.root/'chrome';binary.write_bytes(b'fixed fake browser');binary.chmod(0o700)
+        guard=self.root/'guard';guard.write_text('trusted controlled guard')
+        (self.root/'main-index.html').write_text('<p>actual main snapshot</p>')
+        env=dict(PATH='/usr/bin:/bin',WATCHER_BROWSER_BINARY=str(binary),WATCHER_BROWSER_SHA256=hashlib.sha256(binary.read_bytes()).hexdigest(),WATCHER_BROWSER_GUARD=str(guard))
+        def capture(command,cwd,env,deadline,**kwargs):
+            self.assertIn('--heavy',command);self.assertIn('watcher-browser',command)
+            self.assertEqual((Path(cwd)/'index.html').read_text(),'<p>actual main snapshot</p>')
+            self.assertIn('text',command);self.assertNotIn('BROWSE_BROWSER',env)
+            return json.dumps(dict(exit_code=0,rendered=True,stdout='3 jobs waiting',stderr='')).encode(),0
+        with patch('codex_browser_parent._capture',capture):
+            self.assertEqual(oracle_text(self.root,env)['stdout'],'3 jobs waiting')
+        with patch('codex_browser_parent._capture',return_value=(b'',75)):
+            self.assertEqual(oracle_text(self.root,env)['exit_code'],75)
+        (self.root/'main-index.html').unlink();(self.root/'main-index.html').symlink_to(binary)
+        with self.assertRaises(OSError):oracle_text(self.root,env)
+        with self.assertRaises(ValueError):oracle_text(Path('/'),env)
+
     def test_renderer_uses_shared_heavy_gate_and_immutable_source(self):
         binary=self.root/'chrome';binary.write_bytes(b'not executed');binary.chmod(0o700)
         guard=self.root/'guard';guard.write_text('not executed')

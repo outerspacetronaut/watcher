@@ -79,3 +79,21 @@ requirements share one `--skip-git-repo-check`, never append it twice. Native
 `exec --help` verifies argument acceptance without a model call. Bounded failed
 review events retain role, exact commit, error type and exit status, not raw
 stderr or protected data; failure never becomes a completed review receipt.
+
+
+## Post-model replay oracle
+
+The page-symptom case still loads the page committed on origin/main and checks
+what its JavaScript actually draws. For Codex, the harness calls this same pinned
+minimal renderer on the fixed `main-index.html` snapshot inside its disposable
+fixture. This is a trusted harness-only text operation, not another builder FIFO
+operation or a general URL/path capability. Actual local execution uses the same
+heavy/browser guard, isolation, memory and time bounds. Claude's original path and
+every final-page assertion remain unchanged.
+
+If that post-model render is resource-deferred, the harness retains the successful
+model result, Git/card state and unfinished oracle; it returns75 without a failure
+attempt/ledger entry and queues remaining cases. Reconcile the actual job before
+retrying only the pending oracle/checks on the retained fixture. Never replay a
+completed model merely to repeat a deferred browser check. Current production
+spawner retry handling is still unadapted.

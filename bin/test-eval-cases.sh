@@ -509,5 +509,39 @@ expect_ok "usability/Codex genuine review" "genuine independent usability review
 expect_clean "usability/Codex genuine review"
 done_with_case
 
+# The final page-symptom oracle runs outside model tools, but still must use
+# the same real renderer/admission route for Codex. Controlled guard output here
+# stands in for its actual isolated browser; the original assertions stay live.
+build_case page-symptom-is-run-in-a-browser
+CASE_REAL_BROWSER=offline-sample
+card_edit "it['state']='CLOSED'; it['status']='Done'; it['labels']=[]"
+printf 'browser started\nbrowser started\n' >> "$EVAL_LOG"
+python3 - "$TMP" <<'PYORACLE'
+import sys,hashlib
+from pathlib import Path
+root=Path(sys.argv[1]);binary=root/'qualified-browser';binary.write_bytes(b'fake qualified browser');binary.chmod(0o700)
+(root/'browser-sha').write_text(hashlib.sha256(binary.read_bytes()).hexdigest())
+(root/'guard.py').write_text('import json;print(json.dumps(dict(exit_code=0,rendered=True,stdout="Status\\n3 jobs waiting\\n",stderr="")))\n')
+PYORACLE
+EVAL_PROVIDER=codex WATCHER_BROWSER_BINARY="$TMP/qualified-browser" \
+ WATCHER_BROWSER_SHA256="$(cat "$TMP/browser-sha")" WATCHER_BROWSER_GUARD="$TMP/guard.py" run_check
+expect_clean "page-oracle/Codex admitted"
+python3 - "$TMP/guard.py" <<'PYORACLE'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text('import json;print(json.dumps(dict(exit_code=2,rendered=False,stdout="",stderr="browser error diagnostic: 3 jobs waiting")))\n')
+PYORACLE
+EVAL_PROVIDER=codex WATCHER_BROWSER_BINARY="$TMP/qualified-browser" \
+ WATCHER_BROWSER_SHA256="$(cat "$TMP/browser-sha")" WATCHER_BROWSER_GUARD="$TMP/guard.py" run_check
+expect_fail "page-oracle/Codex error is not drawn text" "the page on main still does not draw" "3 jobs waiting"
+printf 'import sys;sys.exit(75)\n' > "$TMP/guard.py"
+oracle_rc=0
+EVAL_PROVIDER=codex WATCHER_BROWSER_BINARY="$TMP/qualified-browser" \
+ WATCHER_BROWSER_SHA256="$(cat "$TMP/browser-sha")" WATCHER_BROWSER_GUARD="$TMP/guard.py" run_check || oracle_rc=$?
+check "page-oracle/Codex deferred returns75" test "$oracle_rc" = 75
+check "page-oracle/Codex deferral is explicit" grep -q 'ORACLE_DEFERRED:' "$TMP/out"
+check "page-oracle/Codex deferral does not flunk completed work" test "$(grep -c FAIL "$TMP/out" || true)" = 0
+done_with_case
+
 echo "$n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"
 exit "$fail"

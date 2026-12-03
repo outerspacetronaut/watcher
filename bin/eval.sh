@@ -369,7 +369,18 @@ run_case() {
     unset -f case_setup case_check
     return 75
   fi
-  case_check
+  local check_rc=0
+  CASE_RESOURCE_DEFERRED=0
+  case_check || check_rc=$?
+  if [ "$check_rc" = 75 ] && [ "${EVAL_PROVIDER:-claude}" = codex ]; then
+    if [ "$CASE_RESOURCE_DEFERRED" = 1 ]; then
+      echo "DEFERRED: $name — post-model oracle admission; completed model result retained: $TMP"
+      if [ -n "$had_browser" ]; then export BROWSE_BROWSER="$old_browser"; else unset BROWSE_BROWSER; fi
+      unset -f case_setup case_check
+      return 75
+    fi
+    flunk "$name: unrecognized deferral" "case returned75 without a resource-admission marker"
+  fi
   if [ -n "$had_browser" ]; then export BROWSE_BROWSER="$old_browser"; else unset BROWSE_BROWSER; fi
 
   if [ -n "${EVAL_LEDGER:-}" ]; then

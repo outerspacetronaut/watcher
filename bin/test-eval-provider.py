@@ -54,6 +54,20 @@ class ProviderTests(unittest.TestCase):
         kept=Path(p.stdout.split('retained: ',1)[1].splitlines()[0]);self.assertTrue(kept.exists())
         __import__('shutil').rmtree(kept)
 
+    def test_post_model_oracle_deferral_keeps_successful_result_without_ledger(self):
+        case=self.root/'oracle-deferred.sh'
+        case.write_text((CASE%'').replace('case_check() { pass "controlled adapter executed"; }','case_check() { CASE_RESOURCE_DEFERRED=1; return 75; }'))
+        ledger=self.root/'ledger.jsonl'
+        p=subprocess.run(['bash','-c','source "$1"; run_case "$2"; exit "$?"',
+            'provider-test',str(BIN/'eval.sh'),str(case)],
+            env=dict(self.env,EVAL_PROVIDER='codex',EVAL_LEDGER=str(ledger)),capture_output=True,text=True,timeout=10)
+        self.assertEqual(p.returncode,75,p.stdout+p.stderr)
+        self.assertIn('post-model oracle admission',p.stdout)
+        self.assertFalse(ledger.exists());self.assertTrue(self.capture.exists())
+        kept=Path(p.stdout.split('completed model result retained: ',1)[1].splitlines()[0])
+        self.assertEqual(json.loads((kept/'result.json').read_text())['subtype'],'success')
+        __import__('shutil').rmtree(kept)
+
     def test_default_claude_limits_and_case_overrides_stay_unchanged(self):
         p=self.run_case('CASE_MAX_TURNS=20; CASE_MAX_BUDGET_USD=1; CASE_TIMEOUT_SEC=900')
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)

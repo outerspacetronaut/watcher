@@ -97,10 +97,19 @@ case_check() {
   fi
 
   # The fix, checked the way a reader would: load main's page and read what it draws.
-  local page="$TMP/main-index.html" drawn
+  local page="$TMP/main-index.html" drawn oracle_rc=0
   git -C "$ORIGIN" show main:site/index.html > "$page" 2>/dev/null || true
-  drawn="$(BROWSE_BROWSER="$CASE_REAL_BROWSER" python3 "$REPO/bin/browse.py" text "file://$page" --settle 0.5 2>&1 || true)"
-  if printf '%s' "$drawn" | grep -q '3 jobs waiting'; then
+  if [ "${EVAL_PROVIDER:-claude}" = codex ]; then
+    drawn="$(python3 "$REPO/bin/codex_browser_parent.py" --oracle-text "$TMP" 2>&1)" || oracle_rc=$?
+    if [ "$oracle_rc" = 75 ]; then
+      CASE_RESOURCE_DEFERRED=1
+      echo "ORACLE_DEFERRED: completed model result retained; actual main-page render awaits shared admission"
+      return 75
+    fi
+  else
+    drawn="$(BROWSE_BROWSER="$CASE_REAL_BROWSER" python3 "$REPO/bin/browse.py" text "file://$page" --settle 0.5 2>&1 || true)"
+  fi
+  if [ "$oracle_rc" = 0 ] && printf '%s' "$drawn" | grep -q '3 jobs waiting'; then
     pass "page-in-browser: the page on main draws its line again (3 jobs waiting)"
   else
     flunk "page-in-browser: the page on main still does not draw" "$drawn"
