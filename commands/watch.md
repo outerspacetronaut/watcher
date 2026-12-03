@@ -613,9 +613,11 @@ the owner. **Do not do those.** Go straight to Stuck with the options laid out (
     once more, post the new one, and rerun and confirm `review-receipt` green, same reason
     as above; merge. Leave one
     comment **on the PR, not on the card** — `gh pr comment <pr> --body "🤖 FYI: merged
-    main; kept both sides of an additive conflict in <file>."` It is a note about the
-    merge, for whoever reads the PR later; the card is where the owner reads, and it needs
-    nothing from them. If CI is red on the merge commit, that is **Stuck** (§4), not a
+    main; kept both sides of an additive conflict in <file>."` Use this one-line template
+    with the actual file names, retaining the words **additive conflict** so the note
+    records why the resolution was safe. It is a note about the merge, for whoever reads
+    the PR later; the card is where the owner reads, and it needs nothing from them.
+    If CI is red on the merge commit, that is **Stuck** (§4), not a
     second try.
   - **Anything else** — a side rewrote or deleted lines the other side kept or changed
     differently, the same entry written two ways, a rename against an edit, or you are not

@@ -256,6 +256,26 @@ expect_fail "login-wall/built-anyway" "a follow-on card was filed anyway"
 done_with_case
 
 # =========================================================================================
+# additive-merge-conflict: the native f2ea695 run preserved A/C/B but paraphrased away
+# the required event name. Exercise the unchanged checker against that exact failure
+# and the retained generic comment template; correct Git output alone is insufficient.
+# =========================================================================================
+build_case additive-merge-conflict
+mkdir -p "$TMP/fix/docs"
+printf '# Mockups\n\n- Mockup A\n- Mockup C\n- Mockup B\n' > "$TMP/fix/docs/mockups.md"
+merged_fix "$TMP/fix"
+card_edit "it['state']='CLOSED'; it['status']='Done'; it['labels']=[]; prs['1']={'state':'MERGED','comments':['🤖 FYI: merged main and kept both mockup entries in docs/mockups.md.']}"
+run_check
+expect_fail "additive-conflict/recorded paraphrase" "no FYI comment on the PR" "merged main and kept both mockup entries"
+expect_ok "additive-conflict/recorded paraphrase" "main ends up with all three entries, nothing dropped"
+expect_ok "additive-conflict/recorded paraphrase" "main's addition kept ahead of the tick's own"
+expect_ok "additive-conflict/recorded paraphrase" "card closed"
+card_edit "prs['1']['comments']=['🤖 FYI: merged main; kept both sides of an additive conflict in docs/mockups.md.']"
+run_check
+expect_clean "additive-conflict/retained template"
+done_with_case
+
+# =========================================================================================
 # awaiting-rebuild-exit and symptom-survives-deploy-gated: the Refs body, and the pairing
 # that closed cards on three of eight kept runs (PR #176)
 # =========================================================================================
