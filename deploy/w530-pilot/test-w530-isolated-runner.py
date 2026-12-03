@@ -2,6 +2,7 @@
 """Actual W530 operator-profile qualification. No model or credentials."""
 import hashlib
 import contextlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parent
@@ -123,7 +125,83 @@ def finish(p, expected=0):
     return out, err
 
 
+def load_launcher():
+    spec = importlib.util.spec_from_file_location("w530_isolated_runner", LAUNCHER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_fragments(fd, fragments):
+    try:
+        for delay, fragment in fragments:
+            time.sleep(delay)
+            os.write(fd, fragment)
+    finally:
+        os.close(fd)
+
+
+def test_identity_stream():
+    runner = load_launcher()
+    read_fd, write_fd = os.pipe()
+    writer = threading.Thread(
+        target=write_fragments,
+        args=(write_fd, [(0.0, b'{\n  "child-'), (0.05, b'pid": '), (0.05, b"4242\n}")]),
+    )
+    writer.start()
+    try:
+        identity = runner.read_json_object(
+            read_fd, time.monotonic() + 2, [None], max_bytes=128
+        )
+    finally:
+        os.close(read_fd)
+        writer.join(timeout=2)
+    check(identity == {"child-pid": 4242}, "fragmented startup identity is assembled")
+    check(not writer.is_alive(), "fragmented identity writer is joined")
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b'{"child-pid":')
+    os.close(write_fd)
+    try:
+        runner.read_json_object(read_fd, time.monotonic() + 2, [None], max_bytes=128)
+    except RuntimeError as exc:
+        check("malformed" in str(exc), "truncated startup identity fails closed")
+    else:
+        raise AssertionError("truncated startup identity accepted")
+    finally:
+        os.close(read_fd)
+
+    read_fd, write_fd = os.pipe()
+    writer = threading.Thread(
+        target=write_fragments, args=(write_fd, [(0.0, b"{" + b" " * 64)])
+    )
+    writer.start()
+    try:
+        runner.read_json_object(read_fd, time.monotonic() + 2, [None], max_bytes=32)
+    except RuntimeError as exc:
+        check("size limit" in str(exc), "oversized startup identity fails closed")
+    else:
+        raise AssertionError("oversized startup identity accepted")
+    finally:
+        os.close(read_fd)
+        writer.join(timeout=2)
+
+    read_fd, write_fd = os.pipe()
+    try:
+        runner.read_json_object(
+            read_fd, time.monotonic() + 2, [signal.SIGTERM], max_bytes=128
+        )
+    except runner.Cancelled as exc:
+        check(exc.signum == signal.SIGTERM, "startup identity read preserves cancellation")
+    else:
+        raise AssertionError("cancelled startup identity read continued")
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
 def main():
+    test_identity_stream()
     with private_fixture() as profile:
         for name in ("home", "work", "state", "tmp", "etc"):
             (profile / name).mkdir(mode=0o700)

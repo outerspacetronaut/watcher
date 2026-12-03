@@ -98,6 +98,51 @@ def read_ready(fd, deadline, interrupted):
     raise RuntimeError("sandbox network startup timed out")
 
 
+def read_json_object(fd, deadline, interrupted, max_bytes=65536):
+    """Read one bounded JSON object without assuming one pipe read is enough."""
+    payload = bytearray()
+    decoder = json.JSONDecoder()
+    while time.monotonic() < deadline:
+        check_cancel(interrupted)
+        timeout = min(0.1, max(0.0, deadline - time.monotonic()))
+        if not select.select([fd], [], [], timeout)[0]:
+            continue
+        check_cancel(interrupted)
+        chunk = os.read(fd, min(4096, max_bytes + 1 - len(payload)))
+        if not chunk:
+            if not payload:
+                raise RuntimeError("sandbox network identity pipe closed before data")
+            try:
+                value = json.loads(payload)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("malformed sandbox network identity") from exc
+            if not isinstance(value, dict):
+                raise RuntimeError("sandbox network identity is not an object")
+            return value
+        payload.extend(chunk)
+        if len(payload) > max_bytes:
+            raise RuntimeError("sandbox network identity exceeds size limit")
+        try:
+            decoded = payload.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if exc.end == len(payload) and exc.reason == "unexpected end of data":
+                continue
+            raise RuntimeError("sandbox network identity is not UTF-8") from exc
+        stripped = decoded.lstrip()
+        if stripped and not stripped.startswith("{"):
+            raise RuntimeError("sandbox network identity is not an object")
+        try:
+            value, end = decoder.raw_decode(stripped)
+        except json.JSONDecodeError:
+            continue
+        if stripped[end:].strip():
+            raise RuntimeError("sandbox network identity has trailing data")
+        if not isinstance(value, dict):
+            raise RuntimeError("sandbox network identity is not an object")
+        return value
+    raise RuntimeError("sandbox network startup timed out")
+
+
 def network_policy(pid, interrupted):
     # Enter only the fresh user/network namespaces, never the host network.
     for name in ("user", "net"):
@@ -160,9 +205,7 @@ def run(args):
         os.close(block_r); fds.remove(block_r)
         if args.network:
             deadline = time.monotonic() + 15
-            payload = read_ready(info_r, deadline, interrupted)
-            # bubblewrap writes one bounded info object before releasing the child.
-            identity = json.loads(payload)
+            identity = read_json_object(info_r, deadline, interrupted)
             pid = identity["child-pid"]
             if not isinstance(pid, int) or pid <= 1:
                 raise RuntimeError("invalid sandbox network identity")
