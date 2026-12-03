@@ -1,0 +1,91 @@
+# W530 isolated pilot
+
+This operator profile prepares a restricted Watcher pilot on the shared W530.
+It does not install a service, merge the draft integration, or enable unattended
+board polling. The user selected W530 on December 3, 2026. Existing Aurelius,
+audio, scheduler, and device services keep their ownership.
+
+## Files and mounts
+
+Copy the two Python files into the private operator staging directory beside
+`tools/`, `codex/`, `release/`, and `profile/`. They are deliberately separate from
+the immutable release used by a tick. On the qualified W530 the directory is
+`/home/semeiotike/watcher-integration/w530-runner-stage-20261203`.
+
+- `tools/usr/` contains Ubuntu's unpacked GitHub CLI, slirp4netns, and libslirp
+  packages. These are private files; no package is installed system-wide.
+- `codex/codex` is a copy of the existing native Codex executable, with no native
+  configuration or authentication copied.
+- `release/` is a separate local clone pinned to a reviewed fork commit.
+- `profile/home`, `work`, `state`, and `tmp` are the only writable mounts.
+- `profile/etc` supplies only fixed passwd/group entries, hosts, DNS, and NSS
+  configuration. It has an empty `ssl/certs` directory for the public CA mount.
+
+The sandbox sees `/usr`, public CA certificates, the tools, native executable,
+and release read-only. It receives a fresh environment, PID/mount/user/IPC/UTS/
+network/cgroup namespaces, minimal device nodes, and a private runtime directory.
+UID 0 maps only to the unprivileged invoking user; effective, permitted, and
+bounding capabilities are empty and `NoNewPrivs` is enabled. The host home,
+service-manager socket, audio, display sockets, and hardware devices are absent.
+
+The network is a separate slirp namespace. A trusted parent installs nft rules
+inside that namespace before allowing the requested command to execute. The
+rules permit sandbox loopback, slirp DNS, and public IPv4 TCP port 443. They
+reject private, link-local, reserved, and IPv6 destinations; other outbound
+traffic is dropped. This is not a hostname allowlist. There is no host-port
+forwarding or host firewall change. The slirp helper receives a parent-held
+exit pipe and is joined on ordinary exit. A fixed isolated Python bootstrap
+requires an explicit authorization byte; setup failure or EOF cannot launch the
+requested command. Do not replace this with bubblewrap's EOF-releasing block FD.
+
+## Foreground admission and limits
+
+Run through the existing common resource guard and retain project locks. Native
+Codex commands require `codex-session` alongside the pilot resource. Reserve
+`--heavy` for actual intensive local stages, not remote inference or sign-in.
+The trusted parent retains inherited guard descriptors while joining its native
+children. Exit 75 remains deferral with no model/failure attempt consumed.
+
+Use a fresh transient user-systemd unit with `--wait --pipe`, `Type=exec`,
+`KillMode=control-group`, `Delegate=no`, `Restart=no`, finite runtime/stop bounds,
+`CPUQuota=100%`, `MemoryHigh=3G`, `MemoryMax=4G`, `TasksMax=128`, `Nice=10`, and
+`UMask=0077`. Place the guard and Python launcher inside the unit, not a
+descriptor-closing `systemd-run` inside an already-admitted command. Inspect the
+actual running unit properties; an unloaded unit's defaults are not evidence.
+
+The operator test uses the private staging directory and the installed common
+guard one directory above it:
+
+```sh
+python3 -I test-w530-isolated-runner.py
+```
+
+Run it through that guarded transient unit. It uses a separate temporary profile,
+no model, and no credentials. It checks filesystem and environment boundaries,
+network restrictions, capabilities, failed startup, malicious Python startup,
+cancellation, parent SIGKILL with a setsid descendant ignoring SIGTERM, deadline
+cleanup, and actual common-guard contention/retry. Uncertain cleanup retains the
+fixture. Source review and these tests do not establish a security boundary
+against kernel vulnerabilities or arbitrary same-user host processes.
+
+## Authentication and remaining gates
+
+Authenticate inside the new private profile. Do not mount or copy the host's
+personal auth files. GitHub must use an identity restricted to the pilot repo
+and board; it must not have an administrative bypass. Codex uses the user's
+eligible ChatGPT sign-in and no API key. Device sign-in approval belongs to the
+user; never put codes, credentials, or tokens in source or durable work logs.
+
+The qualified preparation on December 3 used Watcher release `38184cf`, native
+Codex `0.169.0`, bubblewrap `0.9.0`, slirp4netns `1.2.1`, libslirp `4.7.0`, and
+Ubuntu GitHub CLI `2.45.0`. The actual receipt is private operator state, bound to
+the launcher hash. The earlier 16-case native replay evidence stays pinned to
+its original source and profile.
+
+Before enabling unattended use, qualify the adapter/review/worktree lifecycle
+inside this profile, native scoped GitHub/board access, one real nonproduction
+card-to-PR flow, current commit checks and independent review, supported Diem
+delivery with exact readback, and bounded unattended failure/recovery. Keep the
+existing replay, receipt, verification, merge, and deployment gates intact.
+Rollback is to leave the profile unused and its units stopped; no global service
+or `/opt/watcher` release pointer is changed by this preparation.
