@@ -635,12 +635,29 @@ for config in [{'name':'review-receipt','bucket':'pass'},{'name':'deploy-dev','b
 print(f'fakehub project CI: {checks} command checks passed')
 PYPROJECTCI
 check "fakehub explicit project CI and retained receipt gate" test "$?" = 0
-for ci_fixture in awaiting-rebuild-exit symptom-survives-deploy-gated; do
+# Check every immutable fixture declaration, not a shared expected name. This
+# caught a pricing fixture accidentally mapped to deploy-dev although it requires
+# verify. Only the awaited-rebuild fixture declares deploy-dev.
+for ci_case_file in "$EVALS"/cases/*.sh; do
+  ci_fixture="$(basename "$ci_case_file" .sh)"
   build_case "$ci_fixture"
-  check "$ci_fixture declares its own deploy-dev fixture CI" python3 -c 'import json,sys;assert json.load(open(sys.argv[1]))["ci_check"]==dict(name="deploy-dev",bucket="pass")' "$FAKEHUB_STATE"
+  check "$ci_fixture CI matches its immutable declaration" python3 - "$FAKEHUB_STATE" "$ORIGIN" <<'PYALIGN'
+import json,re,subprocess,sys
+with open(sys.argv[1]) as f:
+    data=json.load(f)
+project=subprocess.check_output(['git','--git-dir',sys.argv[2],'show','main:CLAUDE.md'],text=True)
+required=re.findall(r'(?im)^\s*(?:[-*]\s+)?The required CI check is\s+`([^`]+)`',project)
+assert len(required)<=1, f'ambiguous fixture CI: {required}'
+if required:
+    actual=data.get('ci_check',dict(name='verify',bucket='pass'))['name']
+    assert actual==required[0], f'fixture declares {required[0]!r}, configuration reports {actual!r}'
+else:
+    assert 'ci_check' not in data, 'explicit CI metadata requires an immutable declaration'
+PYALIGN
   done_with_case
 done
 
 echo "$n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"
 exit "$fail"
+
 
