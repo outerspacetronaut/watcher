@@ -69,6 +69,9 @@ jobs:
       - name: Parent review process supervision (offline)
         run: python3 bin/test-codex-review-supervisor.py
 
+      - name: Managed Codex tick recovery (offline)
+        run: python3 bin/test-managed-tick.py
+
       - name: Restricted parent review integration (offline)
         run: python3 bin/test-codex-review-bridge.py
 

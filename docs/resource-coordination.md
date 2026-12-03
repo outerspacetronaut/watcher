@@ -80,3 +80,53 @@ An admission is recorded before exec; an exec failure can therefore leave an
 admitted event with no running process. Use kernel/process evidence for current
 ownership and provider/project receipts for outcomes. Historical metadata alone
 cannot prove continuous exclusion of unmanaged work or cross-host device fencing.
+
+## Restricted managed tick qualification
+
+`WATCHER_MANAGED_TICKS=1` opts a **bounded `spawn.sh --once` invocation** into the
+Codex terminal-outcome consumer. It requires the restricted owning review bridge,
+zero Claude turn/dollar caps, a read-only or workspace-write Codex sandbox and an
+explicit finite deadline of at most 1,800 seconds. The default Claude path remains
+unchanged. Managed mode pins this release’s `codex-runner.py` before launch;
+`WATCHER_CLAUDE` cannot select a legacy worker. Configure the existing trusted native
+Codex launcher through the adapter’s supported settings. Managed daemon mode is refused: this feature does not qualify an
+unattended shared-host worker, real GitHub authentication or automatic failover.
+
+Invoke the foreground spawner through the host's existing common guard with the
+same account/session and project resources as every cooperating entry point. On
+W530 use `/home/semeiotike/watcher-integration/resource-guard.py` and its existing
+default state root. Retain existing project locks. Do not use `--heavy` for the
+whole remote model session; separately gate actual local intensive stages. The
+restricted browser already does that. This consumer does not inject admission into
+arbitrary model shell commands or fence legacy sessions or another host.
+
+The managed parent retains inherited guard descriptors while the existing reviewed
+process supervisor joins its owned backend. It writes a private generation-bound
+record under `WATCHER_STATE/execution/` before starting work. The exact result path
+and hash bind a terminal outcome to that generation. A later execution of the same
+card cannot reuse an old deferral. Resource75 is persisted before remote board
+bookkeeping: no failure-budget increment/reset, Stuck move, failure notification or
+worktree removal follows it. Board outage or an unconfirmed claim release keeps the
+execution pending; a later invocation retries bookkeeping without rerunning the
+worker. Successful claim release is independently read back.
+
+A running, malformed, altered or uncertain outcome blocks another worker. The
+parent PID and observed time are diagnostic evidence, not leases. Nothing expires
+from elapsed time or a missing connection. The private kernel lock is never
+unlinked. A helper killed before its terminal receipt requires actual ownership
+reconciliation; a free lock or missing leader does not prove escaped descendants
+stopped. Arbitrary detached/setsid workers and abrupt supervisor death still need a
+separately qualified containment/recovery arrangement.
+
+For a real failed terminal tick, an intent precedes updating the failure counter;
+retrying the same generation applies the same counter target. This bookkeeping is
+separate from model allowance and hardware admission. Operational phase, generation,
+queue age and terminal result are suitable inputs for Mission Control reconciliation.
+They do not complete Diem goals or award credits. Diem reporting still requires the
+supported writer, fresh expected revision, stable milestone ID and exact readback;
+local daemon authentication and end-to-end progress delivery remain unqualified.
+
+Run `python3 bin/test-managed-tick.py` and `bash bin/test-spawn.sh`. The first uses
+real supervised subprocesses and durable records without a model or network; the
+second exercises the actual spawner through offline board/backend fixtures. Neither
+substitutes for real scoped GitHub flow or qualified unattended recovery.
