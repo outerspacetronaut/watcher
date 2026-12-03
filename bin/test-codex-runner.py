@@ -89,6 +89,7 @@ class CodexRunnerTests(unittest.TestCase):
         self.assertIn('forced_login_method="chatgpt"', invocation["args"])
         self.assertIn('model_provider="openai"', invocation["args"])
         self.assertIn("workspace-write", invocation["args"])
+        self.assertNotIn("features.apps=false", invocation["args"])
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", invocation["args"])
         spec = importlib.util.spec_from_file_location("watcher_tail", BIN / "tail.py")
         tail = importlib.util.module_from_spec(spec)
@@ -149,6 +150,7 @@ class CodexRunnerTests(unittest.TestCase):
         invocation = self.invocation()
         self.assertIn("read-only", invocation["args"])
         self.assertIn("--ignore-user-config", invocation["args"])
+        self.assertIn("features.apps=false", invocation["args"])
         self.assertIn("independent reviewer", invocation["prompt"])
         self.assertIn("Review commit abc123", invocation["prompt"])
         reviewer_path = json.loads(run.stdout)["transcript_path"]
@@ -167,6 +169,7 @@ class CodexRunnerTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         args = self.invocation()["args"]
         self.assertIn("features.shell_tool=false", args)
+        self.assertIn("features.apps=false", args)
         self.assertIn("read-only", args)
         self.assertIn("--skip-git-repo-check", args)
         self.assertEqual(args.count("--skip-git-repo-check"),1)

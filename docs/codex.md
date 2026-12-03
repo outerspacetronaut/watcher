@@ -105,7 +105,9 @@ parent preserves order and roles in private filenames and the reviewer prompt,
 without exposing source, plans or test logs. The unchanged usability contract
 still decides what blocks.
 
-Both use a read-only sandbox and ignore user configuration. Usability runs from an
+Both use a read-only sandbox, ignore user configuration, and explicitly disable
+Codex's built-in connected-app tools (`features.apps=false`). File sandbox mode
+alone does not restrict remote application actions. Usability runs from an
 empty directory with shell tools disabled; its context must contain only the ask,
 You get line, exact commit, and supplied screenshots. These are process/sandbox and
 prompt controls, not a new security boundary for arbitrary MCP tools or custom
@@ -133,7 +135,9 @@ builder's transcript in Peek or failed-tick preservation.
 The normal adapter path is unchanged unless `WATCHER_CODEX_REVIEW_BRIDGE=1` is
 explicitly enabled by the parent. This opt-in is limited to a disposable fixture:
 `WATCHER_CODEX_REVIEW_ROOT` must be the checkout's parent inside temporary storage.
-It refuses `danger-full-access`, ignores user configuration and execpolicy rules, rejects project Codex
+It refuses `danger-full-access`, ignores user configuration and execpolicy rules,
+explicitly disables built-in connected-app tools for the builder and all reviewers,
+and rejects project Codex
 configuration in checkout/ancestors, excludes broad
 temporary-directory writes, and pins builder tool writes to that fixture and its
 Git metadata. The existing restricted launcher must permit exactly those roots.

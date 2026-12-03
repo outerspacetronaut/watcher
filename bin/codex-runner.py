@@ -143,12 +143,15 @@ def codex_command(args, cwd):
            "--sandbox", sandbox, "--config", 'approval_policy="never"',
            "--config", 'model_provider="openai"',
            "--config", 'forced_login_method="chatgpt"']
+    # Read-only files and ignored user config do not disable built-in apps.
+    # These fixed review/fixture roles must not inherit remote app actions.
     if args.agent:
-        cmd += ["--ignore-user-config"]
+        cmd += ["--ignore-user-config", "--config", "features.apps=false"]
         if os.environ.get('WATCHER_CODEX_REVIEW_BRIDGE')=='1':
             cmd += ['--skip-git-repo-check','--ignore-rules']
     elif os.environ.get('WATCHER_CODEX_REVIEW_BRIDGE')=='1':
-        cmd += ['--ignore-user-config','--ignore-rules','--config','sandbox_workspace_write.exclude_slash_tmp=true',
+        cmd += ['--ignore-user-config','--ignore-rules','--config','features.apps=false',
+                '--config','sandbox_workspace_write.exclude_slash_tmp=true',
                 '--config','sandbox_workspace_write.exclude_tmpdir_env_var=true',
                 '--config','sandbox_workspace_write.writable_roots='+json.dumps([str(cwd.parent),str(cwd/'.git')])]
     model = os.environ.get("WATCHER_CODEX_MODEL")

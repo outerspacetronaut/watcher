@@ -24,6 +24,15 @@ root=pathlib.Path(os.environ['FAKE_ROOT']);prompt=sys.stdin.read();args=sys.argv
 os.chdir(args[args.index('--cd')+1])
 mode=os.environ.get('FAKE_BRIDGE_MODE','ok');review='You are an independent ' in prompt
 with (root/'trace.jsonl').open('a') as f:f.write(json.dumps(dict(kind='review' if review else 'builder',pid=os.getpid(),args=args,cwd=os.getcwd()))+'\n')
+if mode in ('apps_deny','apps_deny_usability'):
+ # Model the native apps default as enabled. Exercise the real parent/helper
+ # process path with a policy canary, never an actual connected-device action.
+ apps=True
+ for i,arg in enumerate(args[:-1]):
+  if arg in ('-c','--config') and args[i+1].startswith('features.apps='):
+   apps=args[i+1].split('=',1)[1]!='false'
+ if apps:
+  print('connected-app tools remain enabled',file=sys.stderr);sys.exit(41)
 def emit(x):print(json.dumps(x),flush=True)
 if review and 'independent usability' in prompt and args.count('--skip-git-repo-check')!=1:
  print("error: '--skip-git-repo-check' cannot be used multiple times",file=sys.stderr);sys.exit(2)
@@ -69,7 +78,7 @@ else:
   with ReviewMailbox(os.environ['WATCHER_REVIEW_MAILBOX'],os.environ['WATCHER_REVIEW_RUN_ID']) as m:
    for i in range(4):m.publish_request(uuid.uuid4().hex,b'{}')
   time.sleep(60)
- role='usability' if mode in ('usability','usability_labeled','usability_unlabeled_multi') else 'reviewer'
+ role='usability' if mode in ('usability','usability_labeled','usability_unlabeled_multi','apps_deny_usability') else 'reviewer'
  context=root/'context.txt';context.write_text(json.dumps({'ask':'Show alert','you_get':'Visible alert'}) if role=='usability' else 'Review the fixture exact head and verification.')
  command=[sys.executable,str(pathlib.Path(os.environ['RUNNER_BIN'])/'codex-runner.py'),'--agent',role,'--context-file',str(context),'--output-format','json']
  if role=='usability':
@@ -188,6 +197,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result['codex_thread_id'],'review-thread')
         self.assertIn(self.sha,result['result'])
         calls=self.trace();self.assertEqual([c['kind'] for c in calls],['builder','review'])
+
         self.assertNotEqual(calls[0]['pid'],calls[1]['pid'])
         self.assertEqual(calls[1]['args'][calls[1]['args'].index('--sandbox')+1],'read-only')
         mailboxes=list(self.root.glob('watcher-review-*'))
@@ -196,6 +206,13 @@ class BridgeTests(unittest.TestCase):
         builder_files=list((self.root/'transcripts'/str(self.checkout).replace('/','-')).glob('*.jsonl'))
         events=[json.loads(l) for f in builder_files for l in f.read_text().splitlines()]
         self.assertEqual(sum(e.get('type')=='watcher_review_completed' for e in events),1)
+
+    def test_connected_app_policy_is_denied_for_builder_and_each_parent_review_role(self):
+        for mode in ('apps_deny','apps_deny_usability'):
+            with self.subTest(mode=mode):
+                reply=self.helper(self.invoke(mode))
+                self.assertEqual(reply['helper_rc'],0,reply)
+                self.assertEqual([c['kind'] for c in self.trace()[-2:]],['builder','review'])
 
     def test_usability_stays_picture_only_in_empty_directory(self):
         reply=self.helper(self.invoke('usability'))
