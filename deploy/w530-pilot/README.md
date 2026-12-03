@@ -31,6 +31,10 @@ model roots or a symlinked native auth directory fail before launch. The model
 profile has no GitHub credential; real board/PR work still needs a separately
 qualified restricted route. The ordinary profile is for trusted operator
 commands and must never launch a model while it holds administrator GitHub auth.
+Inside a reviewed immutable fixture release, select `WATCHER_CODEX` as
+`/opt/watcher/deploy/w530-pilot/codex-native` to retain the native `--no-daemon`
+selection. The outer trusted launcher owns admission descriptors and joins the
+native process; the CLI itself is not the admission owner.
 
 The sandbox sees `/usr`, public CA certificates, the tools, native executable,
 and release read-only. It receives a fresh environment, PID/mount/user/IPC/UTS/

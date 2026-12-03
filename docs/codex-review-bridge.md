@@ -41,8 +41,10 @@ unchanged failing fixture and its genuine separate transcript and exact-head rec
    descriptor. Repository hooks, filters, config includes, object alternates and
    attributes overrides never configure parent Git. Git replacement objects are
    disabled in both checks and the parent reviewer environment, so replacement
-   references cannot bind a verdict to a different source tree. Submodules, linked Git metadata
-   and metadata exceeding the documented bounds fail closed. The harness's
+   references cannot bind a verdict to a different source tree. Submodules and
+   metadata exceeding the documented bounds fail closed. Linked Git metadata is
+   refused by default; the bounded single-owner fixture opt-in below is separate.
+   The harness's
    untracked prompt copies are allowed only when anchored regular files exactly
    match the trusted release; every other dirty/untracked entry is rejected. The actual normalized
    adapter/session/thread/transcript result is returned through an identity-bound
@@ -54,6 +56,32 @@ Contexts/images must be under the fixture root, outside the checkout. For bridge
 usability calls the context file is JSON with only `ask` and `you_get` strings;
 PNG screenshots are supplied with `--image`. All context remains untrusted data.
 A field whitelist cannot establish semantic absence of code or malicious instructions.
+
+## Default linked-worktree fixture
+
+`WATCHER_CODEX_LINKED_WORKTREES=1` permits only the standard layout created by
+`worktree.sh new`: `<temporary fixture>/<repo>-worktrees/<card>` points to its
+sibling `<repo>/.git/worktrees/<card>`. Repository/card names are bounded ASCII
+names. The enclosing fixture must be owned temporary storage; the shared temporary
+directory itself is not an acceptable fixture. The regular `.git` file, exact
+`commondir` value and reciprocal `gitdir` file must match this fixed layout.
+Pointers never select an arbitrary metadata directory. Owned no-follow directory
+descriptors pin every fixture path component before bounded regular-file reads.
+
+Parent snapshots copy HEAD/index from the per-worktree directory and
+refs/objects/packed-refs/shallow from the common directory. Source configuration,
+hooks, alternate object stores and worktree configuration remain excluded. The
+helper resolves HEAD through the same layout as parent checks, including packed
+refs. The builder receives its existing fixture-parent write root plus only the
+common `.git`; the sibling main checkout is not writable. Reviewers receive no
+write-root grant. Bounds, deadlines, cancellation and dirty-tree checks remain.
+
+This is explicitly a **single-owner disposable fixture**. A common `.git` write
+grant allows mutation of all shared refs, hooks, config and worktree records.
+Retain the common project/repository resource lock for the entire invocation;
+a per-card lock is insufficient. Do not run sibling editors or workers in that
+fixture. This opt-in does not qualify general shared-repository execution,
+unattended dispatch, native GitHub access or deployment.
 
 ## Bounds and private evidence
 

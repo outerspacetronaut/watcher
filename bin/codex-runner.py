@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from codex_review_bridge import ParentReviewLoop, submit, snapshot
 from codex_browser_pipe import BrowserDeferred
 from codex_review_request import screenshot_roles
-from codex_review_git import private_root
+from codex_review_git import private_root, git_write_roots
 from codex_review_supervisor import ReviewError
 from codex_work_limit import WorkBudget, WorkLimit
 
@@ -152,8 +152,14 @@ def codex_command(args, cwd):
     elif os.environ.get('WATCHER_CODEX_REVIEW_BRIDGE')=='1':
         cmd += ['--ignore-user-config','--ignore-rules','--config','features.apps=false',
                 '--config','sandbox_workspace_write.exclude_slash_tmp=true',
-                '--config','sandbox_workspace_write.exclude_tmpdir_env_var=true',
-                '--config','sandbox_workspace_write.writable_roots='+json.dumps([str(cwd.parent),str(cwd/'.git')])]
+                '--config','sandbox_workspace_write.exclude_tmpdir_env_var=true']
+        if sandbox == 'workspace-write':
+            roots = git_write_roots(cwd)
+            cmd += ['--config', 'sandbox_workspace_write.writable_roots=' + json.dumps(roots)]
+            # Native Codex protects Git metadata by default. Grant only the
+            # exact validated fixture/common-metadata roots, never reviewer tools.
+            for root in roots:
+                cmd += ['--add-dir', root]
     model = os.environ.get("WATCHER_CODEX_MODEL")
     if model:
         cmd += ["--model", model]

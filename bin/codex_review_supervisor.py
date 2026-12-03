@@ -206,7 +206,9 @@ def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=
     else:
         if request.images or request.image_roles:raise ReviewError('source review cannot accept images or image roles')
         labels=()
-    checkout = Path(checkout).resolve()
+    # Preserve lexical ancestors for the metadata resolver's no-follow walk.
+    # Resolving a symlink first would erase the substitution we must reject.
+    checkout = Path(os.path.abspath(checkout))
     deadline = time.monotonic() + timeout
     env = dict(os.environ if parent_env is None else parent_env)
     home = Path(env.get('WATCHER_HOME', str(HERE.parent))).resolve()

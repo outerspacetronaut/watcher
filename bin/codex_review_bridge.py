@@ -21,9 +21,9 @@ import uuid
 from codex_review_request import (decode_request, RequestWindow, RequestError,
                                   MAX_CONTEXT_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES, screenshot_roles)
 from codex_review_mailbox import ReviewMailbox, MailboxError
-from codex_review_git import bounded_file as snapshot
+from codex_review_git import bounded_file as snapshot, git_head
 from codex_review_supervisor import execute_review, ReviewError, ReviewInterrupted, _stop
-from codex_browser_pipe import BrowserParent, BrowserDeferred
+from codex_browser_pipe import BrowserParent, BrowserDeferred, BrowserPipeError
 from codex_browser_parent import Renderer
 
 
@@ -65,7 +65,7 @@ def fixture_root(checkout, temp_base=None):
 
 def submit(args, cwd):
     """Builder-side helper: snapshot data and wait; never initialize a model."""
-    checkout = Path(os.environ.get('WATCHER_REVIEW_CHECKOUT','')).resolve()
+    checkout = Path(os.path.abspath(os.environ.get('WATCHER_REVIEW_CHECKOUT','')))
     if not cwd.is_relative_to(checkout):
         raise ValueError('helper must run inside its owning checkout')
     root = fixture_root(checkout, os.environ.get('WATCHER_REVIEW_TEMP_BASE'))
@@ -84,17 +84,7 @@ def submit(args, cwd):
     if args.agent!='usability' and getattr(args,'image_role',[]):raise ValueError('image roles are only for usability')
     context = snapshot(args.context_file, root, MAX_CONTEXT_BYTES).decode('utf-8')
     context = {'text': context} if args.agent == 'reviewer' else strict_json(context)
-    head=snapshot(checkout/'.git/HEAD',root,4096).decode('ascii').strip()
-    if head.startswith('ref: '):
-        ref=head[5:]
-        if not re.fullmatch(r'refs/[A-Za-z0-9_./-]+',ref) or '..' in ref.split('/'):
-            raise ValueError('invalid fixture HEAD reference')
-        try:head=snapshot(checkout/'.git'/ref,root,4096).decode('ascii').strip()
-        except FileNotFoundError:
-            packed=snapshot(checkout/'.git/packed-refs',root,1024*1024).decode('ascii')
-            matches=[line.split()[0] for line in packed.splitlines() if len(line.split())==2 and line.split()[1]==ref]
-            if len(matches)!=1:raise ValueError('missing exact fixture HEAD')
-            head=matches[0]
+    head = git_head(checkout, deadline)
     data = dict(version=2, run_id=run_id, request_id=uuid.uuid4().hex,
                 role=args.agent, commit=head, image_roles=list(labels),
                 context=context, images=[base64.b64encode(snapshot(p, root, MAX_IMAGE_BYTES)).decode()
@@ -206,6 +196,7 @@ class ParentReviewLoop:
         if request is None:
             return
         self.check()
+        review_deadline = self.deadline
         try:
             # Supervisor propagates this same allowance into all Git checks and
             # runtime capture; no identity check gets an extra deadline window.
@@ -215,7 +206,17 @@ class ParentReviewLoop:
             review_deadline=time.monotonic()+min(self.review_seconds,remaining)
             def builder_alive():
                 self.owner_alive()
-                self.service_browser(review_deadline)
+                try:
+                    self.service_browser(review_deadline)
+                except BrowserPipeError as exc:
+                    # An expired review reservation can reach this callback
+                    # before _capture checks its own identical deadline. Preserve
+                    # a failed review outcome; malformed/shared-session IPC still
+                    # aborts the owning builder normally.
+                    if (str(exc) == 'browser IPC deadline exceeded' and
+                            time.monotonic() >= review_deadline):
+                        raise ReviewError('review deadline exceeded') from exc
+                    raise
             response = execute_review(request, self.checkout,
                 timeout=min(self.review_seconds, remaining), parent_env=self.parent_env,
                 cancel=builder_alive)
@@ -235,6 +236,13 @@ class ParentReviewLoop:
             self.pending_signal = exc.signum
             self.check()
         except (OSError, ReviewError) as exc:
+            if self.browser and time.monotonic() >= review_deadline:
+                # execute_review has joined the failed reviewer/render processes.
+                # Do not reuse a possibly reserved FIFO channel or invent a result.
+                self.browser.close()
+                self.browser = None
+                self.on_review(dict(type='watcher_browser_cancelled',
+                    reason='review_deadline', run_id=request.run_id))
             self.on_review(dict(type='watcher_review_failed',run_id=request.run_id,request_id=request.request_id,
                 role=request.role,commit=request.commit,error_type=type(exc).__name__,
                 exit_status=getattr(exc,'exit_status',None)))

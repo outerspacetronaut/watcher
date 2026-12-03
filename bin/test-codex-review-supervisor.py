@@ -256,6 +256,125 @@ class Reviews(unittest.TestCase):
         with self.assertRaises(supervisor.ReviewError):
             supervisor.execute_review(request,self.checkout,launcher=self.launcher,parent_env=self.env)
 
+    def linked_checkout(self):
+        main = self.checkout
+        checkout = main.parent / (main.name + '-worktrees') / 'card-qualification'
+        self.git('worktree', 'add', '-b', 'card-qualification', str(checkout))
+        self.checkout = checkout
+        self.env['WATCHER_CODEX_LINKED_WORKTREES'] = '1'
+        return main, main / '.git/worktrees/card-qualification'
+
+    def test_default_linked_worktree_uses_own_head_index_and_shared_objects(self):
+        main, metadata = self.linked_checkout()
+        (self.checkout / 'source.txt').write_text('card source\n')
+        self.git('add', '.'); self.git('commit', '-qm', 'card source')
+        self.sha = self.git('rev-parse', 'HEAD').strip()
+        self.request = protocol.ReviewRequest(**dict(self.request.__dict__, commit=self.sha))
+        # The main checkout deliberately has a different HEAD and dirty files.
+        (main / 'main-only').write_text('separate checkout')
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='1'):
+            result = self.run_review()
+            self.assertEqual(result['commit'], self.sha)
+            (self.checkout / 'source.txt').write_text('uncommitted card change\n')
+            with self.assertRaisesRegex(supervisor.ReviewError, 'uncommitted'):
+                self.run_review()
+
+    def test_linked_worktree_is_opt_in_and_reciprocal_paths_are_required(self):
+        main, metadata = self.linked_checkout()
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='0'):
+            with self.assertRaises(supervisor.ReviewError): self.run_review()
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='1'):
+            for name, bad in [('commondir', '../../elsewhere\n'),
+                              ('gitdir', str(main / '.git') + '\n')]:
+                path = metadata / name; original = path.read_bytes()
+                try:
+                    path.write_text(bad)
+                    with self.assertRaises(supervisor.ReviewError): self.run_review()
+                finally:
+                    path.write_bytes(original)
+            pointer = self.checkout / '.git'; original = pointer.read_bytes()
+            pointer.write_text('gitdir: ' + str(main / '.git') + '\n')
+            with self.assertRaises(supervisor.ReviewError): self.run_review()
+            pointer.write_bytes(original)
+            common = main / '.git'; saved = main / 'saved-metadata'
+            common.rename(saved); common.symlink_to(saved, target_is_directory=True)
+            try:
+                with self.assertRaises(supervisor.ReviewError): self.run_review()
+            finally:
+                common.unlink(); saved.rename(common)
+
+    def test_linked_worktree_never_reads_common_or_worktree_config(self):
+        main, metadata = self.linked_checkout()
+        hook = self.root / 'config-canary'
+        include = self.root / 'host-config'
+        include.write_text('[core]\nfsmonitor = ' + str(hook) + '\n')
+        hook.write_text('#!/bin/sh\ntouch "' + str(self.pidfile) + '"\n')
+        hook.chmod(0o755)
+        subprocess.run(['git', '-C', str(main), 'config', 'extensions.worktreeConfig', 'true'],
+                       env=self.env, check=True)
+        (metadata / 'config.worktree').write_text('[include]\npath = ' + str(include) + '\n')
+        with (main / '.git/config').open('a') as stream:
+            stream.write('[include]\npath = ' + str(include) + '\n')
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='1'):
+            self.assertEqual(self.run_review()['commit'], self.sha)
+        self.assertFalse(self.pidfile.exists())
+
+    def test_linked_packed_branch_refs_bind_helper_and_parent_to_same_head(self):
+        from codex_review_git import git_head, git_write_roots
+        main, metadata = self.linked_checkout()
+        self.git('pack-refs', '--all', '--prune')
+        self.assertFalse((main / '.git/refs/heads/card-qualification').exists())
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='1'):
+            self.assertEqual(git_head(self.checkout), self.sha)
+            self.assertEqual(self.run_review()['commit'], self.sha)
+            self.assertEqual(git_write_roots(self.checkout),
+                             [str(self.checkout.parent), str(main / '.git')])
+            self.assertNotIn(str(main), git_write_roots(self.checkout))
+
+    def test_linked_pointer_bounds_and_symlinked_ancestors_fail_closed(self):
+        main, metadata = self.linked_checkout()
+        pointer = self.checkout / '.git'; original = pointer.read_bytes()
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='1'):
+            for bad in (b'gitdir: /outside/fixture\n', b'x' * 4097):
+                try:
+                    pointer.write_bytes(bad)
+                    with self.assertRaises(supervisor.ReviewError): self.run_review()
+                finally:
+                    pointer.write_bytes(original)
+            saved = self.root / 'saved-main'
+            main.rename(saved); main.symlink_to(saved, target_is_directory=True)
+            try:
+                with self.assertRaises(supervisor.ReviewError): self.run_review()
+            finally:
+                main.unlink(); saved.rename(main)
+
+    def test_linked_checkout_ancestor_symlink_is_not_resolved_before_validation(self):
+        main, metadata = self.linked_checkout()
+        actual = self.checkout
+        alias = self.root / 'fixture-alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.checkout = alias / actual.relative_to(self.root)
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='1'):
+            with self.assertRaises(supervisor.ReviewError): self.run_review()
+
+    def test_linked_metadata_changes_during_read_and_expired_deadline_fail_closed(self):
+        import codex_review_git as metadata_module
+        _main, metadata = self.linked_checkout()
+        original_read = os.read
+        changed = [False]
+        def mutate(fd, size):
+            data = original_read(fd, size)
+            if data.startswith(b'gitdir: ') and not changed[0]:
+                changed[0] = True
+                with (self.checkout / '.git').open('ab') as stream: stream.write(b'changed')
+            return data
+        with mock.patch.dict(os.environ, WATCHER_CODEX_LINKED_WORKTREES='1'):
+            with mock.patch.object(metadata_module.os, 'read', side_effect=mutate):
+                with self.assertRaises(ValueError): metadata_module.git_head(self.checkout)
+            self.assertTrue(changed[0])
+            with self.assertRaisesRegex(ValueError, 'deadline'):
+                metadata_module.git_head(self.checkout, time.monotonic() - 1)
+
     def test_only_exact_trusted_regular_prompt_copies_are_allowed(self):
         home=self.root/'release';(home/'agents').mkdir(parents=True)
         (home/'agents/reviewer.md').write_text('Trusted reviewer contract')

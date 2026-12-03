@@ -1,10 +1,10 @@
 """Bounded config-free Git metadata views for fixed parent identity checks.
 
 Never run parent Git against builder-selected repository configuration, hooks,
-filters, alternates or submodule configuration. This is for disposable clones,
-not arbitrary worktree/partial-clone/submodule execution.
+filters, alternates or submodule configuration. Linked metadata is an explicit
+single-owner disposable-fixture opt-in, not general shared-repository authority.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import os
 import re
 from pathlib import Path
@@ -55,14 +55,150 @@ def bounded_file(path, root, limit):
         os.close(fd)
 
 
+def _check(deadline, cancel):
+    if cancel is not None:
+        cancel()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ValueError('parent Git metadata deadline exceeded')
+
+
+def _directory(parent, name, deadline=None, cancel=None):
+    _check(deadline, cancel)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    if os.fstat(fd).st_uid != os.geteuid():
+        os.close(fd)
+        raise ValueError('Git metadata directory has another owner')
+    return fd
+
+
+def _file_at(directory, name, limit, deadline=None, cancel=None):
+    """Read an owned bounded regular file through already anchored directories."""
+    _check(deadline, cancel)
+    parts = Path(name).parts
+    if not parts or Path(name).is_absolute() or any(p in ('.', '..') for p in parts):
+        raise ValueError('invalid relative Git metadata name')
+    with ExitStack() as stack:
+        for part in parts[:-1]:
+            directory = _directory(directory, part, deadline, cancel)
+            stack.callback(os.close, directory)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, fd)
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
+                or before.st_nlink != 1 or before.st_size > limit):
+            raise ValueError('invalid bounded Git metadata file')
+        _check(deadline, cancel)
+        data = os.read(fd, limit + 1)
+        after = os.fstat(fd)
+        if (len(data) != before.st_size or len(data) > limit or
+                (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise ValueError('Git metadata changed during read')
+        return data
+
+
+@contextmanager
+def git_metadata(checkout, deadline=None, cancel=None):
+    """Pin clone metadata, or the exact default linked layout inside one fixture.
+
+    Pointer contents never choose authority. The sole accepted common directory
+    is the fixed sibling <repo>/.git of <repo>-worktrees/<card>, below a private
+    temporary fixture. Every component from the temporary anchor is no-follow.
+    """
+    checkout = Path(os.path.abspath(checkout))
+    with ExitStack() as stack:
+        _check(deadline, cancel)
+        worktree = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, worktree)
+        try:
+            common = _directory(worktree, '.git', deadline, cancel)
+        except NotADirectoryError:
+            if os.environ.get('WATCHER_CODEX_LINKED_WORKTREES', '0') != '1':
+                raise ValueError('linked Git metadata requires explicit fixture opt-in')
+            parent = checkout.parent
+            if (not parent.name.endswith('-worktrees') or
+                    not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', checkout.name)):
+                raise ValueError('unsupported linked worktree layout')
+            repo = parent.name[:-len('-worktrees')]
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', repo):
+                raise ValueError('unsupported linked repository name')
+            root = parent.parent
+            bases = {Path('/tmp').resolve(), Path(tempfile.gettempdir()).resolve()}
+            bases = [base for base in bases if root != base and root.is_relative_to(base)]
+            if not bases:
+                raise ValueError('linked Git metadata must stay inside a temporary fixture')
+            base = max(bases, key=lambda p: len(p.parts))
+            fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            for part in root.relative_to(base).parts:
+                fd = _directory(fd, part, deadline, cancel)
+                stack.callback(os.close, fd)
+            root_fd = fd
+            linked_parent = _directory(root_fd, parent.name, deadline, cancel)
+            stack.callback(os.close, linked_parent)
+            anchored_worktree = _directory(linked_parent, checkout.name, deadline, cancel)
+            stack.callback(os.close, anchored_worktree)
+            if ((os.fstat(anchored_worktree).st_dev, os.fstat(anchored_worktree).st_ino) !=
+                    (os.fstat(worktree).st_dev, os.fstat(worktree).st_ino)):
+                raise ValueError('linked checkout changed while pinning metadata')
+            worktree = anchored_worktree
+            main = _directory(root_fd, repo, deadline, cancel)
+            stack.callback(os.close, main)
+            common = _directory(main, '.git', deadline, cancel)
+            stack.callback(os.close, common)
+            records = _directory(common, 'worktrees', deadline, cancel)
+            stack.callback(os.close, records)
+            source = _directory(records, checkout.name, deadline, cancel)
+            stack.callback(os.close, source)
+            common_path = root / repo / '.git'
+            expected = common_path / 'worktrees' / checkout.name
+            if _file_at(worktree, '.git', 4096, deadline, cancel) != ('gitdir: ' + str(expected) + '\n').encode():
+                raise ValueError('linked Git pointer differs from fixed fixture layout')
+            if _file_at(source, 'commondir', 4096, deadline, cancel) != b'../..\n':
+                raise ValueError('linked common directory differs from fixed fixture layout')
+            if _file_at(source, 'gitdir', 4096, deadline, cancel) != (str(checkout / '.git') + '\n').encode():
+                raise ValueError('linked Git backlink differs from owning checkout')
+        else:
+            stack.callback(os.close, common)
+            source = common
+            common_path = checkout / '.git'
+        yield common, source, worktree, common_path
+
+
+def git_head(checkout, deadline=None, cancel=None):
+    """Helper identity uses the same pinned layout as parent verification."""
+    with git_metadata(checkout, deadline, cancel) as (common, source, _, _path):
+        head = _file_at(source, 'HEAD', 4096, deadline, cancel).decode('ascii').strip()
+        if head.startswith('ref: '):
+            ref = head[5:]
+            if not re.fullmatch(r'refs/[A-Za-z0-9_./-]+', ref) or '..' in ref.split('/'):
+                raise ValueError('invalid fixture HEAD reference')
+            try:
+                head = _file_at(common, ref, 4096, deadline, cancel).decode('ascii').strip()
+            except FileNotFoundError:
+                packed = _file_at(common, 'packed-refs', 1024 * 1024, deadline, cancel).decode('ascii')
+                matches = [line.split()[0] for line in packed.splitlines()
+                           if len(line.split()) == 2 and line.split()[1] == ref]
+                if len(matches) != 1:
+                    raise ValueError('missing exact fixture HEAD')
+                head = matches[0]
+        if not re.fullmatch('[0-9a-f]{40}', head):
+            raise ValueError('invalid exact fixture HEAD')
+        return head
+
+
+def git_write_roots(checkout):
+    with git_metadata(checkout) as (_common, _source, _worktree, path):
+        return [str(Path(checkout).parent), str(path)]
+
+
 @contextmanager
 def git_view(checkout, deadline=None, cancel=None):
-    checkout = Path(checkout).resolve()
-    worktree = os.open(checkout,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    stack = ExitStack()
     try:
-        source = os.open('.git', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,dir_fd=worktree)
+        common, source, worktree, _path = stack.enter_context(git_metadata(checkout, deadline, cancel))
     except BaseException:
-        os.close(worktree)
+        stack.close()
         raise
     count, size = [0], [0]
     def check():
@@ -113,11 +249,12 @@ def git_view(checkout, deadline=None, cancel=None):
         with tempfile.TemporaryDirectory(prefix='git-',dir=private_root()) as directory:
             target=Path(directory)
             for name in ['HEAD','index','packed-refs','shallow']:
-                try:copy_file(source,name,target/name)
+                fd = source if name in ('HEAD', 'index') else common
+                try:copy_file(fd,name,target/name)
                 except FileNotFoundError:
                     if name=='HEAD':raise
             for name in ['refs','objects']:
-                child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=source)
+                child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=common)
                 try:
                     dest=target/name;dest.mkdir(mode=0o700)
                     if name=='objects':
@@ -149,4 +286,4 @@ def git_view(checkout, deadline=None, cancel=None):
                 '-c','core.excludesFile='+os.devnull]
             yield command,env,(worktree,)
     finally:
-        os.close(source);os.close(worktree)
+        stack.close()

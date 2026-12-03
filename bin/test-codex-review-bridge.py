@@ -43,6 +43,19 @@ if review:
  assert args[args.index('--sandbox')+1]=='read-only'
  assert '--ignore-user-config' in args
  assert not any(k.startswith('WATCHER_REVIEW_') for k in os.environ)
+ if mode=='browser_reserve_timeout':
+  import fcntl,stat
+  sys.path.insert(0,os.environ['RUNNER_BIN'])
+  from codex_browser_pipe import directory,endpoint,write_frame,read_frame
+  channel=directory(os.environ['WATCHER_BROWSER_CHANNEL'])
+  lock=endpoint(channel,'access.lock',os.O_RDONLY,stat.S_ISREG);fcntl.flock(lock,fcntl.LOCK_EX)
+  incoming=endpoint(channel,'response',os.O_RDONLY,stat.S_ISFIFO)
+  outgoing=endpoint(channel,'request',os.O_WRONLY,stat.S_ISFIFO)
+  deadline=time.monotonic()+10
+  write_frame(outgoing,dict(version=1,run_id=os.environ['WATCHER_BROWSER_RUN_ID'],type='reserve'),4096,deadline)
+  read_frame(incoming,3*1024*1024,deadline)
+  (root/'review-reserved').write_text('ready')
+  time.sleep(60)
  if mode in ('browser_review','browser_review_slow'):
   assert 'WATCHER_BROWSER_TRACE_LOG' not in os.environ
   probe=subprocess.run([sys.executable,str(pathlib.Path(os.environ['RUNNER_BIN'])/'browse.py'),'check','file://'+os.environ['WATCHER_BROWSER_CHECKOUT']+'/site/index.html','--width','390','--height','844','--settle','0'],capture_output=True,text=True,timeout=4)
@@ -99,6 +112,9 @@ else:
   sys.exit(0)
  p=subprocess.run(command,env=child_env,capture_output=True,text=True,timeout=10)
  text=json.dumps(dict(helper_rc=p.returncode,helper_stdout=p.stdout,helper_stderr=p.stderr))
+ if mode=='browser_reserve_timeout':
+  probe=subprocess.run([sys.executable,str(pathlib.Path(os.environ['RUNNER_BIN'])/'browse.py'),'check','file://'+str(pathlib.Path.cwd()/'site/index.html')],capture_output=True,text=True,timeout=2)
+  text=json.dumps(dict(helper_rc=p.returncode,browser_after_rc=probe.returncode))
 emit(dict(type='item.completed',item=dict(type='agent_message',text=text)))
 emit(dict(type='turn.completed',usage=dict(input_tokens=10,cached_input_tokens=0,output_tokens=5)))
 '''
@@ -171,6 +187,29 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(sum(e.get('type')=='watcher_browser_completed' for e in events),1)
         self.assertFalse((self.root/'browser.trace').exists())
 
+    def test_default_linked_worktree_completes_parent_helper_and_readonly_review(self):
+        main = self.checkout
+        checkout = main.parent / (main.name + '-worktrees') / 'card-qualification'
+        subprocess.run(['git', 'worktree', 'add', '-b', 'card-qualification', str(checkout)],
+                       cwd=main, env=self.env, check=True, capture_output=True)
+        self.checkout = checkout
+        self.root = checkout.parent
+        self.env.update(FAKE_ROOT=str(self.root), WATCHER_CODEX_REVIEW_ROOT=str(self.root),
+                        WATCHER_CODEX_LINKED_WORKTREES='1')
+        reply = self.helper(self.invoke())
+        self.assertEqual(reply['helper_rc'], 0, reply)
+        calls = self.trace()
+        self.assertEqual([c['kind'] for c in calls], ['builder', 'review'])
+        grants = [a for a in calls[0]['args'] if a.startswith('sandbox_workspace_write.writable_roots=')]
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(json.loads(grants[0].split('=', 1)[1]),
+                         [str(checkout.parent), str(main / '.git')])
+        self.assertIn('read-only', calls[1]['args'])
+        self.assertFalse(any('writable_roots' in a for a in calls[1]['args']))
+        self.assertNotIn('--add-dir', calls[1]['args'])
+        self.assertEqual([calls[0]['args'][i+1] for i,a in enumerate(calls[0]['args']) if a=='--add-dir'],
+                         [str(checkout.parent), str(main / '.git')])
+
     def test_browser_operation_respects_short_independent_review_deadline(self):
         settings=self.browser_config()
         (self.root/'guard.py').write_text('import time;time.sleep(20)\n')
@@ -179,6 +218,16 @@ class BridgeTests(unittest.TestCase):
         self.assertNotEqual(reply['helper_rc'],0)
         self.assertLess(time.monotonic()-start,2)
         for call in self.trace():self.stopped(call['pid'])
+
+    def test_expired_review_reservation_is_joined_and_channel_is_not_reused(self):
+        start = time.monotonic()
+        reply = self.helper(self.invoke('browser_reserve_timeout',
+                            WATCHER_CODEX_REVIEW_SECONDS='1', **self.browser_config()))
+        self.assertTrue((self.root / 'review-reserved').exists())
+        self.assertNotEqual(reply['helper_rc'], 0)
+        self.assertNotEqual(reply['browser_after_rc'], 0)
+        self.assertLess(time.monotonic() - start, 3)
+        for call in self.trace(): self.stopped(call['pid'])
 
     def test_browser_deferral_cancels_owned_builder_and_returns_75(self):
         run=self.invoke('browser_defer',**self.browser_config(True))
