@@ -36,11 +36,17 @@ def checked_dir(path):
     return path
 
 
-def command(network, info_fd, block_fd, argv):
+def command(network, info_fd, block_fd, argv, model_profile=False):
     for name in ("home", "work", "state", "tmp", "etc"):
         checked_dir(PROFILE / name)
     for path in (TOOLS, RELEASE, CODEX):
         checked_dir(path)
+    # Model execution gets its own writable roots. Only the existing native
+    # ChatGPT state is shared; the operator home (including gh auth) is absent.
+    prefix = "model-" if model_profile else ""
+    roots = {name: checked_dir(PROFILE / (prefix + name))
+             for name in ("home", "work", "state", "tmp")}
+    auth = checked_dir(PROFILE / "home/.codex") if model_profile else None
     out = ["/usr/bin/bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent",
            "--new-session", "--cap-drop", "ALL", "--clearenv",
            "--hostname", "watcher-w530", "--ro-bind", "/usr", "/usr",
@@ -57,10 +63,10 @@ def command(network, info_fd, block_fd, argv):
            "--ro-bind", str(TOOLS / "usr"), "/opt/tools",
            "--ro-bind", str(RELEASE), "/opt/watcher",
            "--ro-bind", str(CODEX), "/opt/codex",
-           "--bind", str(PROFILE / "home"), "/home/watcher",
-           "--bind", str(PROFILE / "work"), "/work",
-           "--bind", str(PROFILE / "state"), "/state",
-           "--bind", str(PROFILE / "tmp"), "/tmp",
+           "--bind", str(roots["home"]), "/home/watcher",
+           "--bind", str(roots["work"]), "/work",
+           "--bind", str(roots["state"]), "/state",
+           "--bind", str(roots["tmp"]), "/tmp",
            "--setenv", "HOME", "/home/watcher",
            "--setenv", "PATH", "/opt/tools/bin:/opt/codex:/usr/bin:/bin",
            "--setenv", "LANG", "C.UTF-8",
@@ -72,6 +78,8 @@ def command(network, info_fd, block_fd, argv):
            "--setenv", "BROWSER", "/bin/false",
            "--setenv", "WATCHER_HOME", "/opt/watcher",
            "--chdir", "/work"]
+    if auth is not None:
+        out += ["--bind", str(auth), "/home/watcher/.codex"]
     if network:
         # bubblewrap's --block-fd also releases on EOF. Require our own explicit
         # byte before exec so setup failure or parent death cannot run the ask.
@@ -198,7 +206,7 @@ def run(args):
         info_r, info_w = os.pipe()
         block_r, block_w = os.pipe()
         fds += [info_r, info_w, block_r, block_w]
-        argv = command(args.network, info_w, block_r, args.command)
+        argv = command(args.network, info_w, block_r, args.command, args.model_profile)
         check_cancel(interrupted)
         child = subprocess.Popen(argv, pass_fds=(info_w, block_r) if args.network else ())
         os.close(info_w); fds.remove(info_w)
@@ -253,6 +261,8 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--network", action="store_true", help="private slirp network; host loopback disabled")
+    p.add_argument("--model-profile", action="store_true",
+                   help="separate model roots; share only private-profile ChatGPT state, never operator GitHub auth")
     p.add_argument("--seconds", type=int, default=120)
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()

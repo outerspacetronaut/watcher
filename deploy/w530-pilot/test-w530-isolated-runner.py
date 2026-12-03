@@ -66,7 +66,7 @@ def descendants(pid):
     return found
 
 
-def start(profile, argv, network=False, fault=None, seconds=30, guarded=False):
+def start(profile, argv, network=False, fault=None, seconds=30, guarded=False, model_profile=False):
     # Override the profile in the trusted operator test process only. The public
     # launcher exposes no arbitrary host mount or profile selection switch.
     code = (
@@ -83,7 +83,7 @@ def start(profile, argv, network=False, fault=None, seconds=30, guarded=False):
             f"marker=pathlib.Path({str(profile / 'state/startup')!r}); "
             "m.network_policy=lambda *a: (marker.write_text('ready'),time.sleep(2),original(*a))[-1]; "
         )
-    args = (["--network"] if network else []) + ["--seconds", str(seconds), "--"] + argv
+    args = (["--network"] if network else []) + (["--model-profile"] if model_profile else []) + ["--seconds", str(seconds), "--"] + argv
     code += f"sys.argv=['runner']+{args!r}; sys.exit(m.main())"
     launch = [sys.executable, "-I", "-S", "-c", code]
     if guarded:
@@ -226,6 +226,52 @@ print('FILESYSTEM_PASS')
         out, _ = finish(start(profile, ["/usr/bin/python3", "-I", "-S", "-c", offline]))
         check("FILESYSTEM_PASS" in out, "private home/proc/runtime/env/read-only-release checks")
         check((profile / "work/owned").read_text() == "private work", "private workspace persists")
+
+        # Use conspicuous synthetic canaries, never real authentication files.
+        operator_config = profile / "home/.config/gh"
+        operator_config.mkdir(parents=True)
+        (operator_config / "hosts.yml").write_text("SYNTHETIC_OPERATOR_GITHUB_CANARY")
+        (profile / "home/.gitconfig").write_text("SYNTHETIC_OPERATOR_GIT_CANARY")
+        (profile / "home/operator-only").write_text("operator")
+        (profile / "home/.codex/native-state-canary").write_text("synthetic ChatGPT state")
+        for name in ("home", "work", "state", "tmp"):
+            (profile / ("model-" + name)).mkdir(mode=0o700)
+            if name != "home":
+                (profile / name / "operator-only").write_text("operator")
+        model_probe = """import os,pathlib,subprocess
+home=pathlib.Path('/home/watcher')
+assert not (home/'.config/gh/hosts.yml').exists()
+assert not (home/'.gitconfig').exists()
+assert not (home/'operator-only').exists()
+assert not pathlib.Path('/home/semeiotike').exists()
+assert not any(os.environ.get(k) for k in ('GH_TOKEN','GITHUB_TOKEN','OPENAI_API_KEY','CODEX_API_KEY'))
+assert (home/'.codex/native-state-canary').read_text()=='synthetic ChatGPT state'
+for root in ('/work','/state','/tmp'):
+    assert not pathlib.Path(root,'operator-only').exists()
+    pathlib.Path(root,'model-only').write_text('model')
+assert subprocess.run(['gh','auth','status'],capture_output=True).returncode!=0
+print('MODEL_PROFILE_PASS')
+"""
+        out, _ = finish(start(profile, ["/usr/bin/python3", "-I", "-S", "-c", model_probe], model_profile=True))
+        check("MODEL_PROFILE_PASS" in out, "model sees native ChatGPT state but no operator GitHub, Git, home or workspace canaries")
+        check(all((profile / ("model-" + n) / "model-only").read_text() == "model"
+                  and not (profile / n / "model-only").exists() for n in ("work", "state", "tmp")),
+              "model writable roots persist separately from operator roots")
+        check((operator_config / "hosts.yml").read_text() == "SYNTHETIC_OPERATOR_GITHUB_CANARY",
+              "operator GitHub canary remains unchanged")
+
+        # Missing or symlinked roots fail before bubblewrap or the ask starts.
+        (profile / "model-state").rename(profile / "model-state-retained")
+        ask_model = ["/usr/bin/python3", "-I", "-S", "-c", "open('/work/unexpected','w').write('ran')"]
+        finish(start(profile, ask_model, model_profile=True), expected=78)
+        check(not (profile / "model-work/unexpected").exists(), "missing model root never falls back to operator roots")
+        (profile / "model-state-retained").rename(profile / "model-state")
+        (profile / "home/.codex").rename(profile / "home/codex-retained")
+        (profile / "home/.codex").symlink_to(profile / "home/codex-retained", target_is_directory=True)
+        finish(start(profile, ask_model, model_profile=True), expected=78)
+        check(not (profile / "model-work/unexpected").exists(), "symlinked native auth directory refuses model launch")
+        (profile / "home/.codex").unlink()
+        (profile / "home/codex-retained").rename(profile / "home/.codex")
 
         network = """import pathlib,socket,subprocess
 status=pathlib.Path('/proc/self/status').read_text()

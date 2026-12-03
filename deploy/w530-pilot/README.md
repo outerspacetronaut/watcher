@@ -21,6 +21,17 @@ the immutable release used by a tick. On the qualified W530 the directory is
 - `profile/etc` supplies only fixed passwd/group entries, hosts, DNS, and NSS
   configuration. It has an empty `ssl/certs` directory for the public CA mount.
 
+Use `--model-profile` for native model execution. It requires separate private
+`profile/model-home`, `model-work`, `model-state`, and `model-tmp` directories.
+Only the existing private-profile `home/.codex` directory is mounted into the
+model home, so native Codex can use and refresh the user's completed ChatGPT
+sign-in without copying authentication. Operator GitHub configuration, Git
+configuration, home, work, state, and temporary files are not mounted. Missing
+model roots or a symlinked native auth directory fail before launch. The model
+profile has no GitHub credential; real board/PR work still needs a separately
+qualified restricted route. The ordinary profile is for trusted operator
+commands and must never launch a model while it holds administrator GitHub auth.
+
 The sandbox sees `/usr`, public CA certificates, the tools, native executable,
 and release read-only. It receives a fresh environment, PID/mount/user/IPC/UTS/
 network/cgroup namespaces, minimal device nodes, and a private runtime directory.
@@ -67,6 +78,9 @@ cancellation, parent SIGKILL with a setsid descendant ignoring SIGTERM, deadline
 cleanup, and actual common-guard contention/retry. Uncertain cleanup retains the
 fixture. Source review and these tests do not establish a security boundary
 against kernel vulnerabilities or arbitrary same-user host processes.
+Synthetic canaries also verify that the model profile can use native ChatGPT
+state while operator GitHub/Git configuration and writable roots remain hidden.
+These canaries contain no real credentials.
 
 ## Authentication and remaining gates
 
