@@ -40,6 +40,13 @@ if review:
   assert 'features.shell_tool=false' in args
   assert '--image' in args and os.getcwd()!=str(root/'worktree')
 else:
+ if mode=='work_limit':
+  for i in range(1,9):
+   if i==2:(root/'partial-stage').write_text('Building')
+   if i==3:(root/'partial-findings').write_text('case-a: 41')
+   emit(dict(type='item.started',item=dict(id='work-'+str(i),type='command_execution',command='fixture work')))
+   time.sleep(.06)
+  time.sleep(60)
  if mode=='closed_builder_pipe':os.close(1);time.sleep(.75);sys.exit(0)
  if mode=='builder_hang':time.sleep(60)
  if mode=='invalid_requests':
@@ -94,8 +101,8 @@ class BridgeTests(unittest.TestCase):
             subprocess.run(['git',*command],cwd=self.checkout,env=self.env,check=True,capture_output=True)
         self.sha=subprocess.run(['git','rev-parse','HEAD'],cwd=self.checkout,capture_output=True,text=True,check=True).stdout.strip()
 
-    def invoke(self,mode='ok',**updates):
-        return subprocess.run([sys.executable,str(BIN/'codex-runner.py'),'-p','/watch 1','--output-format','json'],
+    def invoke(self,mode='ok',runner_args=(),**updates):
+        return subprocess.run([sys.executable,str(BIN/'codex-runner.py'),'-p','/watch 1','--output-format','json',*runner_args],
             cwd=self.checkout,env=dict(self.env,FAKE_BRIDGE_MODE=mode,**updates),capture_output=True,text=True,timeout=12)
 
     def trace(self):
@@ -210,6 +217,24 @@ class BridgeTests(unittest.TestCase):
         run=self.invoke('invalid_requests');self.assertNotEqual(run.returncode,0)
         self.assertIn('error budget',json.loads(run.stdout)['error'])
         for call in self.trace():self.stopped(call['pid'])
+
+    def test_work_item_interruption_preserves_meaningful_partial_work(self):
+        run=self.invoke('work_limit',runner_args=['--max-work-items','5','--session-seconds','3'])
+        self.assertNotEqual(run.returncode,0)
+        result=json.loads(run.stdout)
+        self.assertEqual(result['subtype'],'error_work_item_limit')
+        self.assertEqual(result['work_items_observed'],5)
+        self.assertEqual((self.root/'partial-stage').read_text(),'Building')
+        self.assertEqual((self.root/'partial-findings').read_text(),'case-a: 41')
+        for call in self.trace():self.stopped(call['pid'])
+
+    def test_work_limits_require_owning_bridge_and_finite_elapsed(self):
+        for args,env in [(['--max-work-items','5'],{'WATCHER_CODEX_REVIEW_BRIDGE':'0'}),
+                         (['--max-work-items','-1'],{}),(['--session-seconds','nan'],{}),
+                         (['--session-seconds','1801'],{})]:
+            run=self.invoke(runner_args=args,**env)
+            self.assertNotEqual(run.returncode,0)
+            self.assertEqual(self.trace(),[])
 
     def test_shared_deadline_stops_builder_without_review(self):
         run=self.invoke('builder_hang',WATCHER_CODEX_BRIDGE_SECONDS='.25')

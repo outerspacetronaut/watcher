@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from codex_review_bridge import ParentReviewLoop, submit, snapshot
 from codex_review_git import private_root
 from codex_review_supervisor import ReviewError
+from codex_work_limit import WorkBudget, WorkLimit
 
 
 HERE = Path(__file__).resolve().parent
@@ -208,7 +209,18 @@ def run(args):
     transcript = None
     isolated = None
     bridge = None
+    work_budget = None
     try:
+        if args.max_work_items or args.session_seconds is not None:
+            if args.agent or os.environ.get('WATCHER_CODEX_REVIEW_BRIDGE')!='1':
+                raise ValueError('Codex work/elapsed limits require the restricted owning builder bridge')
+        if args.max_work_items < 0 or args.max_work_items > 4096:
+            raise ValueError('invalid work-item limit')
+        if args.max_work_items:
+            work_budget = WorkBudget(args.max_work_items)
+        if args.session_seconds is not None:
+            if not 0 < args.session_seconds <= 1800:
+                raise ValueError('invalid finite session elapsed limit')
         # Refuse to pretend that Claude's budget is enforced by another CLI.
         if args.max_turns or args.max_budget_usd:
             raise ValueError("Codex does not implement Claude turn/dollar limits; explicitly set "
@@ -221,6 +233,8 @@ def run(args):
         if bridge_flag=='1' and not args.agent:
             reject_project_runtime_config(cwd)
         prompt = build_prompt(args, cwd, home)
+        if work_budget:
+            prompt += "\nProvider limit: the parent interrupts at %s observed non-message work items; this is not Claude turns or dollars.\n" % work_budget.maximum
         # Picture reviews see no checkout or project/user configuration. Their
         # selected contract and supplied pictures/context are their only inputs.
         execution_dir = cwd
@@ -241,7 +255,7 @@ def run(args):
         if not args.agent and bridge_flag == '1':
             if os.environ.get('WATCHER_CODEX_SANDBOX', 'workspace-write') not in ('workspace-write', 'read-only'):
                 raise ValueError('disposable review bridge forbids broad sandbox access')
-            bridge = ParentReviewLoop(cwd, env, transcript.write)
+            bridge = ParentReviewLoop(cwd, env, transcript.write, timeout=args.session_seconds)
             env.update(bridge.environment())
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as source:
             source.write(prompt)
@@ -274,6 +288,8 @@ def run(args):
                         transcript.write({"type": "codex_invalid_event", "raw": line.rstrip()})
                         continue
                     transcript.event(event)
+                    if work_budget:
+                        work_budget.observe(event)
                     kind = event.get("type")
                     if kind == "thread.started":
                         result["codex_thread_id"] = event.get("thread_id")
@@ -298,6 +314,8 @@ def run(args):
                 result.update(subtype="success", is_error=False)
             else:
                 result.setdefault("error", "Codex exited %s without a complete successful result" % rc)
+    except WorkLimit as exc:
+        result.update(subtype="error_work_item_limit", is_error=True, error=str(exc))
     except (OSError, ValueError, InterruptedError, ReviewError) as exc:
         result["error"] = str(exc)
     finally:
@@ -319,6 +337,9 @@ def run(args):
             transcript.file.close()
         if isolated:
             isolated.cleanup()
+    if work_budget:
+        result["work_item_limit"] = work_budget.maximum
+        result["work_items_observed"] = len(work_budget.items)
     result["duration_ms"] = int((time.monotonic() - started) * 1000)
     return emit_result(args, result)
 
@@ -343,6 +364,10 @@ def main():
                         help="accepted for spawn.sh compatibility; sandbox is selected independently")
     parser.add_argument("--max-turns", type=int, default=0)
     parser.add_argument("--max-budget-usd", type=float, default=0)
+    parser.add_argument("--max-work-items", type=int, default=0,
+                        help="observed work-item interruption boundary for restricted builder fixtures only")
+    parser.add_argument("--session-seconds", type=float,
+                        help="finite shared builder/review elapsed limit, restricted fixtures only")
     parser.add_argument("--output-format", choices=("json", "text"), default="text")
     args = parser.parse_args()
     if bool(args.prompt) == bool(args.agent):

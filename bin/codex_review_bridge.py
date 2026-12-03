@@ -119,12 +119,16 @@ def submit(args, cwd):
 
 class ParentReviewLoop:
     """Single main-thread owner; no second builder/reviewer executor."""
-    def __init__(self, checkout, parent_env, on_review):
+    def __init__(self, checkout, parent_env, on_review, timeout=None):
         if not all(hasattr(os, key) for key in ('waitid', 'WNOWAIT', 'WEXITED', 'WNOHANG', 'P_PID', 'CLD_EXITED')):
             raise ValueError('platform lacks non-reaping bridge supervision')
         self.checkout = checkout
         self.root = fixture_root(checkout)
-        self.deadline = time.monotonic() + seconds('WATCHER_CODEX_BRIDGE_SECONDS', 600)
+        duration = seconds('WATCHER_CODEX_BRIDGE_SECONDS', 600) if timeout is None else timeout
+        if (isinstance(duration,bool) or not isinstance(duration,(int,float)) or
+                not math.isfinite(duration) or not 0 < duration <= 1800):
+            raise ValueError('invalid finite bridge timeout')
+        self.deadline = time.monotonic() + duration
         self.review_seconds = seconds('WATCHER_CODEX_REVIEW_SECONDS', 300)
         self.run_id = uuid.uuid4().hex
         self.window = RequestWindow(self.run_id)

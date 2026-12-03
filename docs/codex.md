@@ -192,11 +192,15 @@ They cover command overrides, subscription-only invocation, success/failure even
 handling, existing transcript readers, token accounting, reviewer separation,
 usability inputs, and signal cleanup. They do not prove a model follows the workflow.
 
-The upstream live replay harness uses Claude-specific per-case limits. It has not
-been ported here; do not disable replay checks or claim it passed on Codex. Keep the
-upstream Claude replay gate on an existing mixed-provider installation. On a new
-Codex-only runner, manually validate a small nonproduction project before enabling
-unattended work; full replay parity is follow-up work.
+The retained replay harness defaults to Claude. An explicit `EVAL_PROVIDER=codex`
+selects finite observed-work and elapsed bounds, with a deliberate Codex counterpart
+for every case overriding Claude caps. Original assertions are retained. See
+[codex-replay-policy.md](codex-replay-policy.md) for event-interruption semantics,
+partial-work limits and qualification commands. The adapter still rejects nonzero
+Claude turn/dollar flags; selecting the policy is not full replay qualification.
+Keep the upstream Claude gate on existing mixed-provider installations and retain
+all draft/deployment restrictions until the complete Codex suite, scoped GitHub
+flow and isolated recovery pass.
 
 Official references:
 

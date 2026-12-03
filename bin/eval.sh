@@ -85,7 +85,7 @@ export FAKEHUB_PY="$EVALS/fakehub.py"
 # EnvironmentFile, but this script also runs by hand and from the deployer (as root,
 # via `su - watcher`), neither of which sources it — so read it here if the caller's shell
 # does not already have it. Harmless where it does not exist (a laptop, CI never runs this).
-if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -r /etc/watcher/env ]; then
+if [ "${EVAL_PROVIDER:-claude}" = claude ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -r /etc/watcher/env ]; then
   set -a; . /etc/watcher/env; set +a
 fi
 
@@ -107,6 +107,31 @@ fail=0; n=0; cases=0; flunks=0
 say()   { printf '  %-66s %s\n' "$1" "$2"; }
 pass()  { n=$((n+1)); say "$1" "ok"; }
 flunk() { n=$((n+1)); fail=1; flunks=$((flunks+1)); say "$1" "FAIL${2:+ — $2}"; }
+
+# Explicit provider policy. Never reinterpret Claude turns/dollars inside the
+# adapter. Codex's observed work items are event-driven interruption points, not
+# money or a pre-admission tool fence; case assertions still prove real progress.
+replay_limits() {
+  local turns="$1" budget="$2" secs="$3"
+  RUNNER_SECONDS="$secs"
+  RUNNER_LIMIT_ARGS=(--max-turns "$turns" --max-budget-usd "$budget")
+  case "${EVAL_PROVIDER:-claude}" in
+    claude) return 0 ;;
+    codex)
+      case "${EVAL_JOBS:-1}" in 1) ;; *) return 78 ;; esac
+      local items="${CASE_CODEX_MAX_WORK_ITEMS:-${EVAL_CODEX_MAX_WORK_ITEMS:-60}}"
+      # Every case overriding Claude-specific ceilings must deliberately supply
+      # its provider-native counterpart. No future capped case silently loses it.
+      if [ -n "${CASE_MAX_TURNS:-}${CASE_MAX_BUDGET_USD:-}" ] && [ -z "${CASE_CODEX_MAX_WORK_ITEMS:-}" ]; then return 78; fi
+      case "$items:$secs" in *[!0-9:]*|:*|*:) return 78 ;; esac
+      [ "$items" -ge 1 ] && [ "$items" -le 4096 ] && [ "$secs" -ge 11 ] && [ "$secs" -le 1800 ] || return 78
+      # Leave bounded ordinary-signal cleanup time before the outer watchdog.
+      RUNNER_LIMIT_ARGS=(--max-turns 0 --max-budget-usd 0 --max-work-items "$items" --session-seconds "$((10#$secs - 10))")
+      printf '  Codex policy: %s observed work items; %ss outer elapsed; no dollar equivalence\n' "$items" "$secs"
+      return 0 ;;
+    *) return 78 ;;
+  esac
+}
 
 # --- helpers a case's case_setup() calls -------------------------------------------------
 
@@ -244,6 +269,7 @@ run_case() {
   CASE_MAX_TURNS=""
   CASE_MAX_BUDGET_USD=""
   CASE_TIMEOUT_SEC=""
+  CASE_CODEX_MAX_WORK_ITEMS=""
   export FAKEHUB_STATE FAKEHUB_ORIGIN="$ORIGIN" FAKEHUB_LOG="$EVAL_LOG"
 
   # A case may export BROWSE_BROWSER (to hand the tick a browser that logs its own starts).
@@ -294,6 +320,14 @@ run_case() {
   # starts from unset, so one case's ceiling never leaks into the next.
   local turns="${CASE_MAX_TURNS:-$MAX_TURNS}" budget="${CASE_MAX_BUDGET_USD:-$MAX_BUDGET}"
   local secs="${CASE_TIMEOUT_SEC:-$CASE_TIMEOUT}"
+  if ! replay_limits "$turns" "$budget" "$secs"; then
+    flunk "$name: provider policy" "invalid provider/limits, concurrent Codex workers, or capped case missing explicit Codex counterpart"
+    if [ -n "${EVAL_KEEP:-}" ]; then echo "  (kept: $TMP)"; else rm -rf "$TMP"; fi
+    unset -f case_setup case_check
+    if [ -n "$had_browser" ]; then export BROWSE_BROWSER="$old_browser"; else unset BROWSE_BROWSER; fi
+    return
+  fi
+
 
   # The tick's own scratch directory (`scratch="$(mktemp -d)"`, commands/watch.md §1)
   # lands inside the case's dir: kept with EVAL_KEEP, gone with the case, and never a
@@ -312,9 +346,9 @@ run_case() {
     WATCHER_HOME="$REPO" \
     GH_REPO="$EVAL_GH_REPO" \
     OWNER_LOGIN="$EVAL_OWNER_LOGIN" \
-    timeout "$secs" "$CLAUDE_BIN" -p "$CASE_COMMAND" \
+    timeout "$RUNNER_SECONDS" "$CLAUDE_BIN" -p "$CASE_COMMAND" \
       --dangerously-skip-permissions \
-      --max-turns "$turns" --max-budget-usd "$budget" \
+      "${RUNNER_LIMIT_ARGS[@]}" \
       --output-format json \
     > "$out" 2> "$err" )
   rc=$?
@@ -368,7 +402,12 @@ fi
 # to $cases/$n/$fail); once every case has finished, print the logs back in case order and
 # sum the results, so the output reads exactly as a sequential run would. EVAL_JOBS=1 still
 # runs one case at a time.
-JOBS_CAP="${EVAL_JOBS:-4}"
+if [ "${EVAL_PROVIDER:-claude}" = codex ]; then
+  JOBS_CAP="${EVAL_JOBS:-1}"
+  [ "$JOBS_CAP" = 1 ] || { echo "Codex qualification requires EVAL_JOBS=1" >&2; exit 78; }
+else
+  JOBS_CAP="${EVAL_JOBS:-4}"
+fi
 case "$JOBS_CAP" in ''|*[!0-9]*|0) JOBS_CAP=4 ;; esac
 JOBDIR="$(mktemp -d)"
 # A snapshot of the ledger as it stood before this run's own appends — always created, even

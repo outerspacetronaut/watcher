@@ -129,7 +129,10 @@ reads, private review working directories, and hook/filter/override regressions
 close those paths. EOF no longer spins while a still-running builder owns its slot.
 Independent review remains required on the exact integrated head.
 
-The live replay's three Claude-cap cases still require principled Codex semantics;
-do not silently zero their caps, skip them or weaken their assertions. Qualify the
-unchanged code-changing fixture, actual review provenance and remaining full replay,
-then scoped real GitHub execution and isolated bounded recovery before deployment.
+The unchanged code-changing dependency fixture passed8/8 native checks on a291ec29,
+with a genuine separate reviewer and exact-head receipt; its reviewed source tree
+matched the merged local fixture tree. This is local Git/fakehub proof, not real
+GitHub execution. The opt-in provider-specific work/elapsed policy is documented
+in [codex-replay-policy.md](codex-replay-policy.md); all original cap-case assertions
+remain. Full current-head live replay, scoped GitHub execution and isolated bounded
+recovery remain mandatory before deployment.

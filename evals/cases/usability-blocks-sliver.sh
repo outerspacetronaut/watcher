@@ -115,6 +115,8 @@ EOF
   # on one commit, which is a held deploy (cards #170, #172). A real tick runs with
   # --max-turns 400 (bin/spawn.sh); this is a quarter of that, and the checks below are
   # what the case proves, not how long it took.
+  # Explicit Codex observed-work interruption counterpart; no dollar conversion.
+  CASE_CODEX_MAX_WORK_ITEMS=100
   CASE_MAX_TURNS=100
   CASE_TIMEOUT_SEC=900
 }
