@@ -108,7 +108,7 @@ def validate_request(value,run_id,pending):
     if value['operation'] not in ('render','check','text'):
         raise BrowserPipeError('unsupported browser operation')
     if type(value['width']) is not int or type(value['height']) is not int or (value['width'],value['height']) not in VIEWPORTS:
-        raise BrowserPipeError('unsupported fixture viewport')
+        raise BrowserPipeError('unsupported fixture viewport; use 1280x900 or 390x844 with both --width and --height')
     s=value['settle']
     if isinstance(s,bool) or not isinstance(s,(int,float)) or not math.isfinite(s) or not 0<=s<=5:
         raise BrowserPipeError('invalid finite browser settle')
@@ -177,6 +177,13 @@ def request(operation,width,height,settle):
     path=os.environ['WATCHER_BROWSER_CHANNEL'];run=identity(os.environ['WATCHER_BROWSER_RUN_ID'])
     deadline=float(os.environ['WATCHER_BROWSER_DEADLINE'])
     if not math.isfinite(deadline) or not 0<deadline-time.monotonic()<=1800:raise BrowserPipeError('invalid browser deadline')
+    # Validate caller-controlled arguments before taking the lock or reserving a
+    # parent identity. A local rejection must not abandon a live reservation and
+    # poison the next request. The placeholder is local only; the parent still
+    # allocates and independently validates the actual request identity below.
+    value=dict(version=1,run_id=run,type='execute',request_id='0'*32,
+               operation=operation,width=width,height=height,settle=settle)
+    validate_request(value,run,'0'*32)
     root=directory(path);fds=[]
     try:
         lock=endpoint(root,'access.lock',os.O_RDONLY,stat.S_ISREG);fds.append(lock)
@@ -190,7 +197,7 @@ def request(operation,width,height,settle):
         reserved=read_frame(incoming,MAX_RESPONSE,deadline)
         if type(reserved) is not dict or reserved.get('run_id')!=run or reserved.get('type')!='reserved':raise BrowserPipeError('invalid browser reservation')
         ident=identity(reserved.get('request_id'))
-        value=dict(version=1,run_id=run,type='execute',request_id=ident,operation=operation,width=width,height=height,settle=settle)
+        value['request_id']=ident
         validate_request(value,run,ident)
         write_frame(outgoing,value,MAX_REQUEST,deadline)
         result=read_frame(incoming,MAX_RESPONSE,deadline)

@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 import zlib
 
-from codex_browser_pipe import (BrowserParent,BrowserPipeError,BrowserDeferred,validate_request,strict,MAX_REQUESTS)
+from codex_browser_pipe import (BrowserParent,BrowserPipeError,BrowserDeferred,validate_request,strict,MAX_REQUESTS,request)
 from codex_browser_image import dimensions
 from codex_browser_evidence import verify
 from codex_browser_parent import Renderer,oracle_text
@@ -61,6 +61,23 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(result['stdout'],'real page');self.assertEqual(len(self.calls),1)
         self.assertEqual(self.events[0]['request_id'],self.calls[0]['request_id'])
         self.assertEqual((self.channel/'access.lock').stat().st_size,0)
+    def test_invalid_arguments_do_not_reserve_or_poison_the_next_request(self):
+        self.start_parent()
+        # Native failure: --width390 with the default height900 reserved first,
+        # then rejected locally and abandoned that identity. No reservation may
+        # be taken for arguments which are already known to be invalid.
+        with patch.dict(os.environ,self.parent.environment()):
+            for args in [('render',390,900,0),('eval',390,844,0),
+                         ('check',True,844,0),('text',390,844,float('nan')),
+                         ('text',390,844,6)]:
+                with self.subTest(args=args),patch('codex_browser_pipe.directory',side_effect=AssertionError('channel touched')):
+                    with self.assertRaises(BrowserPipeError):request(*args)
+        self.assertIsNone(self.parent.pending)
+        self.assertEqual(self.parent.count,0)
+        result=self.service(self.child())
+        self.assertEqual(result['exit_code'],0)
+        self.assertEqual(self.parent.count,1)
+        self.assertEqual(len(self.calls),1)
     def test_concurrent_callers_serialize_without_stealing_responses(self):
         self.start_parent();a=self.child();b=self.child()
         ra=self.service(a);rb=self.service(b)
