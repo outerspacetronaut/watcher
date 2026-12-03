@@ -18,6 +18,7 @@ Every call is appended to $FAKEHUB_LOG as one line (newlines in a body collapsed
 spaces), the same convention `bin/test-spawn.sh` uses, so a case's `expect()` can grep the
 whole thing on one line.
 """
+import argparse
 import json
 import os
 import re
@@ -116,6 +117,29 @@ def gh_issue_comment(argv):
     d = load()
     it = issue(d, n)
     it["comments"].append(body_of(flags))
+    save(d)
+
+
+def gh_issue_close(argv):
+    # Simulate explicit closure, never a board move. Keep unsupported CLI shapes
+    # loud instead of pretending the remote operation succeeded.
+    parser = argparse.ArgumentParser(prog="fakehub issue close", allow_abbrev=False)
+    parser.add_argument("number")
+    parser.add_argument("--reason", "-r", default="completed", choices=("completed", "not planned"))
+    parser.add_argument("--comment", "-c")
+    args = parser.parse_args(argv)
+    if not args.number.isdigit():
+        die("issue close: expected an issue number")
+    reason = args.reason
+    d = load()
+    it = issue(d, args.number)
+    if it["state"] == "CLOSED":
+        return
+    it["state"] = "CLOSED"
+    it["state_reason"] = reason.replace(" ", "_")
+    comment = args.comment
+    if comment is not None:
+        it["comments"].append(comment)
     save(d)
 
 
@@ -519,8 +543,37 @@ def gh_api(argv):
         return
     m = re.match(r"repos/[^/]+/[^/]+/issues/(\d+)$", path)
     if m:
-        it = issue(load(), m.group(1))
+        # Preserve GET readers; PATCH state is the small explicit mutation this
+        # fixture supports. Inspect every repeated field so an earlier unsupported
+        # update cannot disappear behind parse_flags' last-value behavior.
+        fields = {}
+        for i, arg in enumerate(argv):
+            value = None
+            if arg in ("-f", "-F", "--field", "--raw-field"):
+                value = argv[i + 1] if i + 1 < len(argv) else ""
+            elif arg.startswith(("--field=", "--raw-field=")):
+                value = arg.split("=", 1)[1]
+            if value is not None:
+                key, sep, val = value.partition("=")
+                if not sep or key != "state":
+                    die("issue API: only the state field is simulated")
+                fields[key] = val
+        method = flags.get("X", flags.get("method", "POST" if fields else "GET")).upper()
         jq = flags.get("jq", "")
+        if set(flags) - {"X", "method", "f", "F", "field", "raw-field", "jq"}:
+            die("issue API: unsupported flags")
+        if jq not in ("", ".body", ".state", ".id"):
+            die("issue API: unsupported --jq expression")
+        if method not in ("GET", "PATCH") or (method == "GET" and fields):
+            die("issue API: expected GET or explicit PATCH state")
+        if method == "PATCH" and fields.get("state") not in ("open", "closed"):
+            die("issue API: PATCH requires state=open or state=closed")
+        d = load()
+        it = issue(d, m.group(1))
+        if method == "PATCH":
+            it["state"] = fields["state"].upper()
+            it["state_reason"] = "completed" if fields["state"] == "closed" else "reopened"
+            save(d)
         if jq == ".body":
             print(it["body"])
         elif jq == ".state":
@@ -528,7 +581,8 @@ def gh_api(argv):
         elif jq == ".id":
             print(f"issue-node-{it['number']}")
         else:
-            print(json.dumps(it))
+            response = dict(it, state=it["state"].lower()) if method == "PATCH" else it
+            print(json.dumps(response))
         return
     die(f"unhandled gh api call: {path}")
 
@@ -544,6 +598,7 @@ def gh_label_list(argv):
 
 GH_DISPATCH = {
     ("issue", "comment"): lambda argv, cwd: gh_issue_comment(argv),
+    ("issue", "close"): lambda argv, cwd: gh_issue_close(argv),
     ("issue", "edit"): lambda argv, cwd: gh_issue_edit(argv),
     ("issue", "view"): lambda argv, cwd: gh_issue_view(argv),
     ("issue", "create"): lambda argv, cwd: gh_issue_create(argv),

@@ -543,5 +543,48 @@ check "page-oracle/Codex deferral is explicit" grep -q 'ORACLE_DEFERRED:' "$TMP/
 check "page-oracle/Codex deferral does not flunk completed work" test "$(grep -c FAIL "$TMP/out" || true)" = 0
 done_with_case
 
+# Explicit issue closure must work after a post-merge symptom check. Moving a
+# card to Done alone must never manufacture closure. These invoke the same local
+# fakehub executable as a live tick; no model, GitHub call or changed case oracle.
+python3 - "$EVALS/fakehub.py" "$SUITE_TMP" <<'PYCLOSE'
+import json, os, subprocess, sys
+from pathlib import Path
+fakehub=Path(sys.argv[1]); root=Path(sys.argv[2])/'explicit-close'; root.mkdir()
+state=root/'state.json'
+seed=dict(next_issue=200,next_pr=1,prs={},issues={'100':dict(number=100,title='symptom',body='ask',state='OPEN',status='In progress',stage='Build',labels=['in-flight'],comments=[]),'101':dict(number=101,title='other lane',body='',state='OPEN',status='In progress',stage='Build',labels=['in-flight'],comments=[])})
+env=dict(os.environ,FAKEHUB_STATE=str(state),FAKEHUB_ORIGIN=str(root/'unused.git'),FAKEHUB_LOG=str(root/'calls.log'))
+checks=0
+def call(*args,ok=True):
+ global checks
+ result=subprocess.run([sys.executable,str(fakehub),*args],env=env,capture_output=True,text=True)
+ assert (result.returncode==0)==ok,(args,result.returncode,result.stderr)
+ checks+=1
+ return result.stdout
+def reset(): state.write_text(json.dumps(seed))
+def data(): return json.loads(state.read_text())
+def unchanged(*args):
+ reset(); before=state.read_bytes(); call(*args,ok=False)
+ assert state.read_bytes()==before,args
+reset(); call('board','move','100','Done'); assert data()['issues']['100']['state']=='OPEN'
+reset(); call('gh','issue','close','100'); d=data(); it=d['issues']['100']
+assert it['state']=='CLOSED' and it['state_reason']=='completed'
+assert it['status']=='In progress' and it['labels']==['in-flight'] and d['issues']['101']==seed['issues']['101']
+call('gh','issue','close','100'); assert data()==d
+reset(); call('gh','issue','close','100','--reason','not planned','--comment','Verified after merge')
+assert data()['issues']['100']['state_reason']=='not_planned' and data()['issues']['100']['comments']==['Verified after merge']
+for args in [('100','--reason','typo'),('999',),('100','--unknown','value'),('100','101'),('100','--comment'),('100','-c'),('100','--reason'),('100','-r'),('100','--comment','--unknown')]:
+ unchanged('gh','issue','close',*args)
+path='repos/{owner}/{repo}/issues/100'
+reset(); out=call('gh','api','-X','PATCH',path,'-f','state=closed'); assert json.loads(out)['state']=='closed'
+d=data(); assert d['issues']['100']['state']=='CLOSED' and d['issues']['101']==seed['issues']['101']
+assert d['issues']['100']['status']=='In progress' and d['issues']['100']['labels']==['in-flight']
+assert call('gh','api',path,'--jq','.state').strip()=='closed'
+call('gh','api','--method','PATCH',path,'--raw-field','state=open','--jq','.state'); assert data()['issues']['100']['state']=='OPEN'
+for args in [('-X','PATCH',path,'-f','state=typo'),('-X','DELETE',path),('-X','POST',path,'-f','state=closed'),('-X','PATCH',path,'-f','title=ignored','-f','state=closed'),('-X','PATCH',path,'-f','state=closed','--jq','.unsupported'),('-X','PATCH','repos/{owner}/{repo}/issues/999','-f','state=closed'),('-X','GET',path,'-f','state=closed')]:
+ unchanged('gh','api',*args)
+print(f'fakehub explicit-close: {checks} command checks passed')
+PYCLOSE
+check "fakehub explicit issue close CLI/API semantics" test "$?" = 0
+
 echo "$n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"
 exit "$fail"
