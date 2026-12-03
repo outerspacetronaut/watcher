@@ -14,8 +14,12 @@ the immutable release used by a tick. On the qualified W530 the directory is
 
 - `tools/usr/` contains Ubuntu's unpacked GitHub CLI, slirp4netns, and libslirp
   packages. These are private files; no package is installed system-wide.
-- `codex/codex` is a copy of the existing native Codex executable, with no native
-  configuration or authentication copied.
+- `codex/` contains `codex`, `codex-code-mode-host`, and `codex-exec-server` from
+  one resolved existing standalone native release. Record and verify all three
+  hashes before and after staging; do not mix releases. No native configuration
+  or authentication is copied. A main binary alone can log in but cannot start
+  its shell tool. The model profile refuses missing, linked, nonregular,
+  differently owned, or nonexecutable package members before launching a command.
 - `release/` is a separate local clone pinned to a reviewed fork commit.
 - `profile/home`, `work`, `state`, and `tmp` are the only writable mounts.
 - `profile/etc` supplies only fixed passwd/group entries, hosts, DNS, and NSS
@@ -85,6 +89,9 @@ against kernel vulnerabilities or arbitrary same-user host processes.
 Synthetic canaries also verify that the model profile can use native ChatGPT
 state while operator GitHub/Git configuration and writable roots remain hidden.
 These canaries contain no real credentials.
+Package regression checks also prove no command starts with any missing,
+symlinked, or nonexecutable native member. Both actual companion executables load
+inside the model profile with `--help`; that check does not generate a model turn.
 
 ## Authentication and remaining gates
 

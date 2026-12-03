@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -36,11 +37,28 @@ def checked_dir(path):
     return path
 
 
+def checked_executable(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or not st.st_mode & stat.S_IXUSR):
+            raise RuntimeError("missing owned regular executable: " + str(path))
+    finally:
+        os.close(fd)
+    return path
+
+
 def command(network, info_fd, block_fd, argv, model_profile=False):
     for name in ("home", "work", "state", "tmp", "etc"):
         checked_dir(PROFILE / name)
     for path in (TOOLS, RELEASE, CODEX):
         checked_dir(path)
+    if model_profile:
+        # The standalone CLI delegates shell tools to companion executables.
+        # Refuse incomplete packages before starting a model or bubblewrap.
+        for name in ("codex", "codex-code-mode-host", "codex-exec-server"):
+            checked_executable(CODEX / name)
     # Model execution gets its own writable roots. Only the existing native
     # ChatGPT state is shared; the operator home (including gh auth) is absent.
     prefix = "model-" if model_profile else ""

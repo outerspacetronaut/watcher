@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 LAUNCHER = ROOT / "w530-isolated-runner.py"
@@ -40,7 +41,7 @@ def live(pid, expected_start=None):
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().split(")", 1)[1].split()
         return fields[0] != "Z" and (expected_start is None or fields[19] == expected_start)
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
 
 
@@ -66,7 +67,7 @@ def descendants(pid):
     return found
 
 
-def start(profile, argv, network=False, fault=None, seconds=30, guarded=False, model_profile=False):
+def start(profile, argv, network=False, fault=None, seconds=30, guarded=False, model_profile=False, native_root=None):
     # Override the profile in the trusted operator test process only. The public
     # launcher exposes no arbitrary host mount or profile selection switch.
     code = (
@@ -75,6 +76,8 @@ def start(profile, argv, network=False, fault=None, seconds=30, guarded=False, m
         "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
         f"m.PROFILE=pathlib.Path({str(profile)!r}); "
     )
+    if native_root is not None:
+        code += f"m.CODEX=pathlib.Path({str(native_root)!r}); "
     if fault == "policy":
         code += "m.network_policy=lambda *a: (_ for _ in ()).throw(RuntimeError('injected policy failure')); "
     elif fault == "cancel":
@@ -200,8 +203,21 @@ def test_identity_stream():
         os.close(write_fd)
 
 
+def test_process_disappearance():
+    with patch.object(Path, 'read_text', side_effect=ProcessLookupError(3, 'No such process')):
+        check(not live(os.getpid()), 'process vanishing during proc stat read is terminal')
+    with patch.object(Path, 'read_text', side_effect=PermissionError(13, 'Permission denied')):
+        try:
+            live(os.getpid())
+        except PermissionError:
+            check(True, 'unreadable process ownership is not treated as terminal')
+        else:
+            raise AssertionError('permission failure silently treated as process exit')
+
+
 def main():
     test_identity_stream()
+    test_process_disappearance()
     with private_fixture() as profile:
         for name in ("home", "work", "state", "tmp", "etc"):
             (profile / name).mkdir(mode=0o700)
@@ -272,6 +288,47 @@ print('MODEL_PROFILE_PASS')
         check(not (profile / "model-work/unexpected").exists(), "symlinked native auth directory refuses model launch")
         (profile / "home/.codex").unlink()
         (profile / "home/codex-retained").rename(profile / "home/.codex")
+
+        # A partial standalone package spent a real model turn before discovering
+        # its missing shell host. These negative paths must never start the ask.
+        native_root = profile / 'partial-native'
+        native_root.mkdir(mode=0o700)
+        for name in ('codex', 'codex-code-mode-host', 'codex-exec-server'):
+            executable = native_root / name
+            executable.write_text('#!/bin/sh\nexit 0\n')
+            executable.chmod(0o700)
+        marker = profile / 'model-work/package-unexpected'
+        package_ask = ['/usr/bin/python3', '-I', '-S', '-c',
+                       "open('/work/package-unexpected','w').write('ran')"]
+        for name in ('codex', 'codex-code-mode-host', 'codex-exec-server'):
+            executable = native_root / name
+            retained = native_root / (name + '-retained')
+            executable.rename(retained)
+            finish(start(profile, package_ask, model_profile=True, native_root=native_root), expected=78)
+            check(not marker.exists(), 'missing native ' + name + ' prevents command launch')
+            executable.symlink_to(retained)
+            finish(start(profile, package_ask, model_profile=True, native_root=native_root), expected=78)
+            check(not marker.exists(), 'symlinked native ' + name + ' prevents command launch')
+            executable.unlink()
+            retained.rename(executable)
+            executable.chmod(0o600)
+            finish(start(profile, package_ask, model_profile=True, native_root=native_root), expected=78)
+            check(not marker.exists(), 'nonexecutable native ' + name + ' prevents command launch')
+            executable.chmod(0o700)
+            executable.rename(retained)
+            os.mkfifo(executable, 0o700)
+            finish(start(profile, package_ask, model_profile=True, native_root=native_root), expected=78)
+            check(not marker.exists(), 'nonregular native ' + name + ' prevents command launch without blocking')
+            executable.unlink()
+            retained.rename(executable)
+        helpers = """import subprocess
+for name in ('codex-code-mode-host','codex-exec-server'):
+    result=subprocess.run(['/opt/codex/'+name,'--help'],capture_output=True,timeout=10)
+    assert result.returncode==0,(name,result.returncode,result.stderr[-1000:])
+print('NATIVE_COMPANIONS_LOAD_PASS')
+"""
+        out, _ = finish(start(profile, ['/usr/bin/python3','-I','-S','-c',helpers], model_profile=True))
+        check('NATIVE_COMPANIONS_LOAD_PASS' in out, 'matched native companions load inside isolated model profile without a model')
 
         network = """import pathlib,socket,subprocess
 status=pathlib.Path('/proc/self/status').read_text()
