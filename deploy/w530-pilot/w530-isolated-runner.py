@@ -20,7 +20,8 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from operator_runtime import OperatorExecutor, OperatorParent, RuntimeError_ as OperatorRuntimeError
+from operator_runtime import (OperatorDeferred, OperatorExecutor, OperatorParent,
+                              RuntimeError_ as OperatorRuntimeError)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -418,9 +419,11 @@ def create_operator(args):
     if not args.model_profile or not args.network:
         raise RuntimeError("operator bridge requires --model-profile and --network")
     required = (args.operator_repo, args.operator_card, args.operator_sha,
-                args.operator_checkout, args.board_owner, args.board_number)
+                args.operator_checkout, args.operator_login,
+                args.board_owner, args.board_number)
     if any(value is None for value in required):
-        raise RuntimeError("operator bridge requires explicit repo/card/SHA/checkout/board scope")
+        raise RuntimeError(
+            "operator bridge requires explicit repo/card/SHA/checkout/login/board scope")
     model_state = checked_dir(PROFILE / "model-state")
     model_work = checked_dir(PROFILE / "model-work").resolve()
     checkout = Path(args.operator_checkout).resolve()
@@ -428,15 +431,17 @@ def create_operator(args):
         raise RuntimeError("operator checkout must be a child of the isolated model work root")
     run_id = uuid.uuid4().hex
     name = "watcher-operator-" + run_id
-    path = model_state / name
-    path.mkdir(mode=0o700)
-    path.chmod(0o700)
     deadline = time.monotonic() + min(1800, args.seconds + 20)
     executor = OperatorExecutor(
         checkout, RELEASE, args.operator_repo, args.operator_card,
         args.operator_sha, gh_config=PROFILE / "home/.config/gh",
         board_owner=args.board_owner, board_number=args.board_number,
+        expected_login=args.operator_login,
         gh_path=str(TOOLS / "usr/bin/gh"), timeout=min(120, args.seconds))
+    executor.verify_authority()
+    path = model_state / name
+    path.mkdir(mode=0o700)
+    path.chmod(0o700)
     parent = OperatorParent(path, executor, run_id, deadline)
     environment = {
         "WATCHER_OPERATOR_MAILBOX": "/state/" + name,
@@ -556,6 +561,7 @@ def main():
     p.add_argument("--operator-card", type=int)
     p.add_argument("--operator-sha")
     p.add_argument("--operator-checkout")
+    p.add_argument("--operator-login")
     p.add_argument("--board-owner")
     p.add_argument("--board-number", type=int)
     p.add_argument("--seconds", type=int, default=120)
@@ -567,6 +573,9 @@ def main():
         p.error("a command and a finite deadline from 1 through 1800 seconds are required")
     try:
         return run(args)
+    except OperatorDeferred as exc:
+        print("isolated runner deferred: " + str(exc), file=sys.stderr)
+        return 75
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
         print("isolated runner refused: " + str(exc), file=sys.stderr)
         return 78

@@ -95,10 +95,16 @@ jobs:
       - name: Shared resource admission (offline)
         run: python3 bin/test-resource-guard.py
 
-      - name: W530 operator policy/mailbox (offline)
+      - name: W530 operator policy/mailbox/authority (offline)
         run: |
           python3 deploy/w530-pilot/test-operator-bridge.py
           python3 deploy/w530-pilot/test-operator-runtime.py MailboxTests
+          python3 deploy/w530-pilot/test-operator-runtime.py \
+            ExecutorTests.test_authority_preflight_accepts_exact_non_admin_worker_and_board \
+            ExecutorTests.test_authority_preflight_rejects_unexpected_identity \
+            ExecutorTests.test_authority_preflight_rejects_admin_and_maintain_roles \
+            ExecutorTests.test_authority_preflight_rejects_other_board \
+            ExecutorTests.test_authority_preflight_preserves_remote_deferral
 
       - name: The deployer suite
         run: bash bin/test-deploy.sh

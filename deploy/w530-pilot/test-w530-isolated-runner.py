@@ -101,6 +101,7 @@ def start(profile, argv, network=False, fault=None, seconds=30, guarded=False,
                          "--operator-card", str(operator["card"]),
                          "--operator-sha", operator["sha"],
                          "--operator-checkout", str(operator["checkout"]),
+                         "--operator-login", operator["login"],
                          "--board-owner", operator["board_owner"],
                          "--board-number", str(operator["board_number"])]
     args = ((["--network"] if network else []) +
@@ -510,6 +511,26 @@ print('NATIVE_WORKSPACE_PASS')
         fake_gh = operator_tools_root / 'usr/bin/gh'
         fake_gh.unlink()
         fake_gh.write_text('''#!/bin/sh
+if [ "$#" -eq 2 ] && [ "$1" = "api" ] && [ "$2" = "user" ]; then
+    printf '%s\n' '{"login":"fixture-worker"}'
+    exit 0
+fi
+if [ "$#" -eq 2 ] && [ "$1" = "api" ] && [ "$2" = "repos/outerspacetronaut/watcher/collaborators/fixture-worker/permission" ]; then
+    permission=write
+    [ -f "${0%/*}/.authority-permission" ] && IFS= read -r permission < "${0%/*}/.authority-permission"
+    if [ "$permission" = "defer" ]; then
+        printf '%s\n' 'simulated authority deferral' >&2
+        exit 75
+    fi
+    role="$permission"
+    [ "$permission" = "maintain" ] && permission=write
+    printf '{"permission":"%s","role_name":"%s"}\n' "$permission" "$role"
+    exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = "project" ] && [ "$2" = "view" ] && [ "$3" = "3" ] && [ "$4" = "--owner=fixture-owner" ] && [ "$5" = "--format=json" ]; then
+    printf '%s\n' '{"number":3}'
+    exit 0
+fi
 if [ "$#" -eq 4 ] && [ "$1" = "repo" ] && [ "$2" = "view" ] && [ "$3" = "outerspacetronaut/watcher" ] && [ "$4" = "--json=nameWithOwner" ]; then
     attempts="${0%/*}/.repo-view-attempts"
     count=0
@@ -541,8 +562,23 @@ exit 90
         subprocess.run(['git','add','README'],cwd=operator_checkout,check=True)
         subprocess.run(['git','commit','-qm','fixture'],cwd=operator_checkout,check=True)
         operator_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=operator_checkout,text=True).strip()
-        operator_scope=dict(repo='outerspacetronaut/watcher',card=7,sha=operator_sha,
+        operator_scope=dict(repo='outerspacetronaut/watcher',card=7,sha=operator_sha,login='fixture-worker',
                             checkout=operator_checkout,board_owner='fixture-owner',board_number=3)
+        authority_permission = operator_tools_root/'usr/bin/.authority-permission'
+        authority_marker = profile/'model-work/authority-unexpected'
+        authority_ask = ['/usr/bin/python3','-I','-S','-c',
+                         "open('/work/authority-unexpected','w').write('ran')"]
+        authority_permission.write_text('defer\n')
+        finish(start(profile, authority_ask, network=True, model_profile=True,
+                     operator=operator_scope, tools_root=operator_tools_root), expected=75)
+        check(not authority_marker.exists(),
+              'authority preflight exit75 defers without starting model')
+        authority_permission.write_text('admin\n')
+        finish(start(profile, authority_ask, network=True, model_profile=True,
+                     operator=operator_scope, tools_root=operator_tools_root), expected=78)
+        check(not authority_marker.exists(),
+              'administrator authority refuses bridge before model launch')
+        authority_permission.write_text('write\n')
         operator_probe = """import os,pathlib,subprocess
 assert os.environ['WATCHER_OPERATOR_MAILBOX'].startswith('/state/watcher-operator-')
 assert len(os.environ['WATCHER_OPERATOR_RUN_ID'])==32

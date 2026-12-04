@@ -153,12 +153,74 @@ class ExecutorTests(unittest.TestCase):
         gh_config.mkdir(parents=True)
         return OperatorExecutor(checkout, release, "outerspacetronaut/watcher", 7,
                                 expected, gh_config=gh_config, board_owner="owner",
-                                board_number=3, gh_path="/fixed/gh",
+                                board_number=3, expected_login="restricted-worker",
+                                gh_path="/fixed/gh",
                                 git_path="/fixed/git", jq_path="/usr/bin/jq",
                                 python_path="/fixed/python", capture=capture)
 
     def request(self, argv, ident=REQ):
         return decode_request(wire(argv, ident), RUN)
+
+    @staticmethod
+    def authority_capture(permission="write", role_name="write",
+                          login="restricted-worker", board_number=3, deferred=False):
+        calls = []
+        def capture(command, **kw):
+            calls.append(command)
+            joined = " ".join(command)
+            if joined.endswith("api user"):
+                if deferred:
+                    return 75, b"", b"temporary"
+                return 0, json.dumps({"login": login}).encode(), b""
+            if "/collaborators/restricted-worker/permission" in joined:
+                return 0, json.dumps({
+                    "permission": permission, "role_name": role_name}).encode(), b""
+            if "project view 3" in joined:
+                return 0, json.dumps({"number": board_number}).encode(), b""
+            raise AssertionError("unexpected authority call: " + joined)
+        return calls, capture
+
+    def test_authority_preflight_accepts_exact_non_admin_worker_and_board(self):
+        calls, capture = self.authority_capture()
+        with tempfile.TemporaryDirectory() as root:
+            result = self.make(root, capture).verify_authority()
+        self.assertEqual(result, {
+            "login": "restricted-worker", "repository_permission": "write",
+            "repository_role": "write", "board_owner": "owner", "board_number": 3})
+        self.assertEqual(len(calls), 3)
+
+    def test_authority_preflight_rejects_unexpected_identity(self):
+        calls, capture = self.authority_capture(login="administrator")
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(RuntimeError_, "identity differs"):
+                self.make(root, capture).verify_authority()
+        self.assertEqual(len(calls), 1)
+
+    def test_authority_preflight_rejects_admin_and_maintain_roles(self):
+        for role in ("admin", "maintain"):
+            with self.subTest(role=role):
+                calls, capture = self.authority_capture(
+                    permission="admin" if role == "admin" else "write",
+                    role_name=role)
+                with tempfile.TemporaryDirectory() as root:
+                    with self.assertRaisesRegex(RuntimeError_, "must be exact write"):
+                        self.make(root, capture).verify_authority()
+                self.assertEqual(len(calls), 2)
+
+    def test_authority_preflight_rejects_other_board(self):
+        calls, capture = self.authority_capture(board_number=4)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(RuntimeError_, "board identity differs"):
+                self.make(root, capture).verify_authority()
+        self.assertEqual(len(calls), 3)
+
+    def test_authority_preflight_preserves_remote_deferral(self):
+        from operator_runtime import OperatorDeferred
+        calls, capture = self.authority_capture(deferred=True)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(OperatorDeferred, "deferred"):
+                self.make(root, capture).verify_authority()
+        self.assertEqual(len(calls), 1)
 
     def test_jq_runs_without_operator_home_or_github_environment(self):
         calls = []
@@ -300,6 +362,7 @@ class ExecutorTests(unittest.TestCase):
             executor = OperatorExecutor(
                 checkout, root / "release", "outerspacetronaut/watcher", 7, SHA,
                 gh_config=config, board_owner="owner", board_number=3,
+                expected_login="restricted-worker",
                 gh_path=str(gh), python_path=sys.executable)
             result = executor.execute(self.request(["board", "show", "7"]))
         self.assertEqual(result, {"exit_code": 0, "stdout": "FIXED_PRIVATE_GH\n", "stderr": ""})
@@ -428,7 +491,8 @@ class ExecutorTests(unittest.TestCase):
             (repo / "x").write_text("two")
             subprocess.run(["git", "commit", "-qam", "next"], cwd=repo, check=True)
             executor = OperatorExecutor(repo, root / "release", "outerspacetronaut/watcher", 7,
-                                        base, gh_config=config, board_owner="owner", board_number=3)
+                                        base, gh_config=config, board_owner="owner", board_number=3,
+                                        expected_login="restricted-worker")
             original = executor._capture
             def capture(command, **kw):
                 if "push" in command:

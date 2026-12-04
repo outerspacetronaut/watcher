@@ -51,6 +51,10 @@ class RuntimeError_(RuntimeError):
     pass
 
 
+class OperatorDeferred(RuntimeError_):
+    """Remote authority preflight could not finish; no worker was started."""
+
+
 def _identity(value):
     if type(value) is not str or not IDENTITY.fullmatch(value):
         raise RuntimeError_("invalid operator message identity")
@@ -290,8 +294,8 @@ def _option_argv(args):
 class OperatorExecutor:
     """Trusted fixed-command executor; requests never choose paths or environment."""
     def __init__(self, checkout, watcher_home, repo, card, expected_sha, *,
-                 gh_config, board_owner, board_number, gh_path="/usr/bin/gh",
-                 git_path="/usr/bin/git", jq_path="/usr/bin/jq",
+                 gh_config, board_owner, board_number, expected_login,
+                 gh_path="/usr/bin/gh", git_path="/usr/bin/git", jq_path="/usr/bin/jq",
                  python_path="/usr/bin/python3", bwrap_path="/usr/bin/bwrap",
                  timeout=120, capture=None,
                  owner_alive=None):
@@ -305,6 +309,7 @@ class OperatorExecutor:
         self.branch = self.policy.branch
         self.board_owner = _plain(board_owner, "board owner")
         self.board_number = str(_positive(board_number, "board number"))
+        self.expected_login = _plain(expected_login, "operator login")
         self.gh_path = _absolute(gh_path, "gh")
         self.git_path = _absolute(git_path, "git")
         self.jq_path = _absolute(jq_path, "jq")
@@ -488,6 +493,44 @@ class OperatorExecutor:
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise RuntimeError_("invalid GitHub preflight JSON") from exc
         return value
+
+    def _authority_json(self, args):
+        rc, out, _ = self._gh(args)
+        if rc == 75:
+            raise OperatorDeferred("operator authority preflight deferred")
+        if rc:
+            raise RuntimeError_("operator authority preflight failed")
+        try:
+            return json.loads(out, object_pairs_hook=_strict_object)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise RuntimeError_("invalid operator authority JSON") from exc
+
+    def verify_authority(self):
+        """Fail before model launch unless the parent has the exact narrow identity."""
+        user = self._authority_json(["api", "user"])
+        login = user.get("login") if type(user) is dict else None
+        if type(login) is not str or login.casefold() != self.expected_login.casefold():
+            raise RuntimeError_("operator GitHub identity differs from expected worker")
+
+        permission = self._authority_json([
+            "api", "repos/" + self.repo + "/collaborators/" +
+            self.expected_login + "/permission"])
+        role = permission.get("permission") if type(permission) is dict else None
+        role_name = permission.get("role_name") if type(permission) is dict else None
+        if role != "write" or role_name != "write":
+            raise RuntimeError_(
+                "operator repository role must be exact write without administrative bypass")
+
+        project = self._authority_json([
+            "project", "view", self.board_number, "--owner", self.board_owner,
+            "--format", "json"])
+        number = project.get("number") if type(project) is dict else None
+        if number != int(self.board_number):
+            raise RuntimeError_("operator board identity differs from admitted board")
+
+        return {"login": login, "repository_permission": role,
+                "repository_role": role_name, "board_owner": self.board_owner,
+                "board_number": int(self.board_number)}
 
     def _remote_branch(self, branch, sha):
         value = self._json(["api", "repos/" + self.repo + "/git/ref/heads/" + branch])
