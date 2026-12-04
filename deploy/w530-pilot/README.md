@@ -32,6 +32,9 @@ tick. On the qualified W530 the directory is
 
 Use `--model-profile` for native model execution. It requires separate private
 `profile/model-home`, `model-work`, `model-state`, and `model-tmp` directories.
+The operator bridge additionally requires an owned mode-0700
+`profile/operator-receipts` directory. It is never mounted into the model
+namespace.
 Only the existing private-profile `home/.codex` directory is mounted into the
 model home, so native Codex can use and refresh the user's completed ChatGPT
 sign-in without copying authentication. Operator GitHub configuration, Git
@@ -74,7 +77,12 @@ exit 75 defers the whole launch with exit 75 and starts no worker. This is a
 runtime fail-closed check, not proof that the identity has
 no authority elsewhere; the real restricted identity still requires separate
 qualification. The dependency-free authority cases run in CI with the existing
-operator policy and mailbox checks. The parent retains GitHub configuration
+operator policy and mailbox checks. After a successful preflight and before
+mailbox creation, the parent atomically retains a mode-0600 receipt binding the
+random run ID to the exact login, repository role, card, expected commit, branch,
+board node, owner, number, and writable verdict. The receipt is outside every
+model mount and proves only the authority admitted at startup, not task success
+or continued authority after that observation. The parent retains GitHub configuration
 outside every model mount and passes the model only a mode-700 mailbox path, a
 random run ID, and a finite deadline.
 

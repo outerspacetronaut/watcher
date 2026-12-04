@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -374,6 +375,7 @@ def main():
     with private_fixture() as profile:
         for name in ("home", "work", "state", "tmp", "etc"):
             (profile / name).mkdir(mode=0o700)
+        (profile / "operator-receipts").mkdir(mode=0o700)
         shutil.copytree(ROOT / "profile/etc", profile / "etc", dirs_exist_ok=True)
         shutil.copytree(profile / 'etc', profile / 'model-etc')
         (profile / 'model-etc/passwd').write_text(f'watcher:x:{os.getuid()}:{os.getgid()}:Watcher:/home/watcher:/bin/bash\n')
@@ -612,6 +614,7 @@ assert refused.returncode==78,(refused.returncode,refused.stdout,refused.stderr)
 assert not refused.stdout,refused.stdout
 assert 'operator refused: unsupported gh group' in refused.stderr,refused.stderr
 assert 'SYNTHETIC_OPERATOR_GITHUB_CANARY' not in refused.stderr,refused.stderr
+assert not pathlib.Path('/operator-receipts').exists()
 temporary=subprocess.run(['gh','repo','view','--json','nameWithOwner','--jq','.nameWithOwner'],capture_output=True,text=True,timeout=15)
 assert temporary.returncode==75,(temporary.returncode,temporary.stdout,temporary.stderr)
 assert not temporary.stdout,temporary.stdout
@@ -627,11 +630,39 @@ print('OPERATOR_BRIDGE_FAILURE_RETRY_PASS')
                               tools_root=operator_tools_root))
         check('OPERATOR_BRIDGE_FAILURE_RETRY_PASS' in out,
               'isolated model sees policy refusal, remote deferral, then explicit credential-free retry')
+        check(not authority_marker.exists(),
+              'failed authority preflights never start the requested model command')
         check((operator_tools_root/'usr/bin/.repo-view-attempts').read_text().strip()=='2',
               'operator performs exactly one explicit read retry and never auto-replays')
         retained=list((profile/'model-state').glob('watcher-operator-*'))
         check(len(retained)==1 and any(retained[0].iterdir()),
               'operator mailbox evidence is retained after joined model exit')
+        receipts=list((profile/'operator-receipts').glob('*.authority.json'))
+        check(len(receipts)==1 and receipts[0].name ==
+              retained[0].name.removeprefix('watcher-operator-')+'.authority.json',
+              'authority receipt is bound to the retained operator run identity')
+        receipt_raw=receipts[0].read_bytes()
+        check(receipt_raw.endswith(b'\n') and receipt_raw.count(b'\n')==1,
+              'authority receipt is one newline-terminated JSON record')
+        receipt=json.loads(receipt_raw)
+        check(receipt['schema']==1 and receipt['type']=='watcher-operator-authority'
+              and receipt['status']=='preflight-passed'
+              and receipt['repository']=='outerspacetronaut/watcher'
+              and receipt['login']=='fixture-worker'
+              and receipt['repository_permission']=='write'
+              and receipt['repository_role']=='write'
+              and receipt['card']==7 and receipt['expected_sha']==operator_sha
+              and receipt['branch']=='card-7'
+              and receipt['board_owner']=='fixture-owner'
+              and receipt['board_number']==3
+              and receipt['board_node_id']=='PVT_fixture_board'
+              and receipt['board_viewer_can_update'] is True,
+              'authority receipt retains exact admitted repository and board scope')
+        receipt_stat=receipts[0].stat()
+        check(stat.S_IMODE(receipt_stat.st_mode)==0o600 and receipt_stat.st_nlink==1,
+              'authority receipt is a private singly-linked regular file')
+        check('SYNTHETIC_OPERATOR_GITHUB_CANARY' not in receipts[0].read_text(),
+              'authority receipt contains no credential material')
         check((operator_config/'hosts.yml').read_text()=='SYNTHETIC_OPERATOR_GITHUB_CANARY',
               'outer operator route does not expose or alter credential state')
 

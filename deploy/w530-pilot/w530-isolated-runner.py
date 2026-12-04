@@ -21,7 +21,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from operator_runtime import (OperatorDeferred, OperatorExecutor, OperatorParent,
-                              RuntimeError_ as OperatorRuntimeError)
+                              RuntimeError_ as OperatorRuntimeError,
+                              retain_authority_receipt)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -54,7 +55,6 @@ def checked_executable(path):
     finally:
         os.close(fd)
     return path
-
 
 def model_identity():
     uid, gid = os.getuid(), os.getgid()
@@ -430,6 +430,7 @@ def create_operator(args):
     if checkout == model_work or not checkout.is_relative_to(model_work):
         raise RuntimeError("operator checkout must be a child of the isolated model work root")
     run_id = uuid.uuid4().hex
+    receipt_root = checked_dir(PROFILE / "operator-receipts")
     name = "watcher-operator-" + run_id
     deadline = time.monotonic() + min(1800, args.seconds + 20)
     executor = OperatorExecutor(
@@ -438,7 +439,11 @@ def create_operator(args):
         board_owner=args.board_owner, board_number=args.board_number,
         expected_login=args.operator_login,
         gh_path=str(TOOLS / "usr/bin/gh"), timeout=min(120, args.seconds))
-    executor.verify_authority()
+    authority = executor.verify_authority()
+    retain_authority_receipt(
+        receipt_root, run_id, authority, repository=args.operator_repo,
+        card=args.operator_card, expected_sha=args.operator_sha,
+        branch=executor.branch)
     path = model_state / name
     path.mkdir(mode=0o700)
     path.chmod(0o700)

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import stat
 import sys
 import tempfile
 import threading
@@ -12,7 +13,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from operator_bridge import OperatorPolicy, decode_request
 from operator_runtime import (MAX_REQUESTS, OperatorExecutor, OperatorMailbox,
-                              OperatorParent, RequestWindow, RuntimeError_, submit)
+                              OperatorParent, RequestWindow, RuntimeError_,
+                              retain_authority_receipt, submit)
 
 RUN = "a" * 32
 REQ = "b" * 32
@@ -193,9 +195,29 @@ class ExecutorTests(unittest.TestCase):
         calls, capture = self.authority_capture()
         with tempfile.TemporaryDirectory() as root:
             result = self.make(root, capture).verify_authority()
-        self.assertEqual(result, {
-            "login": "restricted-worker", "repository_permission": "write",
-            "repository_role": "write", "board_owner": "owner", "board_number": 3})
+            self.assertEqual(result, {
+                "login": "restricted-worker", "repository_permission": "write",
+                "repository_role": "write", "board_owner": "owner", "board_number": 3,
+                "board_node_id": "PVT_restricted_board",
+                "board_viewer_can_update": True})
+            receipts = Path(root) / "receipts"
+            receipts.mkdir(mode=0o700)
+            receipt = retain_authority_receipt(
+                receipts, RUN, result, repository="outerspacetronaut/watcher",
+                card=7, expected_sha=SHA, branch="card-7")
+            raw = receipt.read_bytes()
+            self.assertTrue(raw.endswith(b"\n"))
+            self.assertEqual(raw.count(b"\n"), 1)
+            payload = json.loads(raw)
+            self.assertEqual(payload["run_id"], RUN)
+            self.assertEqual(payload["repository"], "outerspacetronaut/watcher")
+            self.assertEqual(payload["card"], 7)
+            self.assertEqual(payload["expected_sha"], SHA)
+            self.assertEqual(payload["branch"], "card-7")
+            self.assertEqual(payload["board_node_id"], "PVT_restricted_board")
+            receipt_stat = receipt.stat()
+            self.assertEqual(stat.S_IMODE(receipt_stat.st_mode), 0o600)
+            self.assertEqual(receipt_stat.st_nlink, 1)
         self.assertEqual(len(calls), 4)
 
     def test_authority_preflight_rejects_unexpected_identity(self):

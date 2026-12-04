@@ -10,6 +10,7 @@ session; it never installs or enables a service.
 import argparse
 import base64
 import binascii
+import datetime
 import json
 import math
 import os
@@ -124,6 +125,89 @@ def _write(fd, name, content):
         os.fsync(child)
     finally:
         os.close(child)
+
+
+def retain_authority_receipt(root, run_id, authority, *, repository, card,
+                             expected_sha, branch):
+    """Atomically retain the exact admitted authority outside model mounts."""
+    if type(run_id) is not str or not IDENTITY.fullmatch(run_id):
+        raise RuntimeError_("invalid authority receipt identity")
+    required = {"login", "repository_permission", "repository_role",
+                "board_owner", "board_number", "board_node_id",
+                "board_viewer_can_update"}
+    if type(authority) is not dict or set(authority) != required:
+        raise RuntimeError_("invalid authority receipt fields")
+    if (type(repository) is not str or
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or
+            type(card) is not int or card < 1 or
+            type(expected_sha) is not str or not SHA.fullmatch(expected_sha) or
+            branch != "card-" + str(card) or
+            authority["repository_permission"] != "write" or
+            authority["repository_role"] != "write" or
+            authority["board_viewer_can_update"] is not True or
+            type(authority["board_node_id"]) is not str or
+            not PROJECT_NODE.fullmatch(authority["board_node_id"]) or
+            type(authority["board_number"]) is not int or
+            authority["board_number"] < 1):
+        raise RuntimeError_("invalid authority receipt scope")
+    root = Path(root)
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temp = "." + run_id + "." + uuid.uuid4().hex + ".tmp"
+    final = run_id + ".authority.json"
+    try:
+        value = os.fstat(root_fd)
+        if (value.st_uid != os.geteuid() or
+                stat.S_IMODE(value.st_mode) != 0o700):
+            raise RuntimeError_(
+                "operator receipt directory must be owned and mode700")
+        payload = {
+            "schema": 1,
+            "type": "watcher-operator-authority",
+            "status": "preflight-passed",
+            "observed_at": datetime.datetime.now(
+                datetime.timezone.utc).isoformat(),
+            "run_id": run_id,
+            "login": authority["login"],
+            "repository": repository,
+            "repository_permission": authority["repository_permission"],
+            "repository_role": authority["repository_role"],
+            "card": card,
+            "expected_sha": expected_sha,
+            "branch": branch,
+            "board_owner": authority["board_owner"],
+            "board_number": authority["board_number"],
+            "board_node_id": authority["board_node_id"],
+            "board_viewer_can_update": authority["board_viewer_can_update"],
+        }
+        raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) +
+               "\n").encode()
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     os.O_NOFOLLOW, 0o600, dir_fd=root_fd)
+        try:
+            _write_all(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.link(temp, final, src_dir_fd=root_fd, dst_dir_fd=root_fd,
+                follow_symlinks=False)
+        os.unlink(temp, dir_fd=root_fd)
+        os.fsync(root_fd)
+        return root / final
+    finally:
+        try:
+            os.unlink(temp, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+        os.close(root_fd)
+
+
+def _write_all(fd, content):
+    view = memoryview(content)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise RuntimeError_("short authority receipt write")
+        view = view[written:]
 
 
 class OperatorMailbox:
@@ -554,7 +638,9 @@ class OperatorExecutor:
 
         return {"login": login, "repository_permission": role,
                 "repository_role": role_name, "board_owner": self.board_owner,
-                "board_number": int(self.board_number)}
+                "board_number": int(self.board_number),
+                "board_node_id": project_id,
+                "board_viewer_can_update": True}
 
     def _remote_branch(self, branch, sha):
         value = self._json(["api", "repos/" + self.repo + "/git/ref/heads/" + branch])
