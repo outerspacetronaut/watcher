@@ -104,7 +104,11 @@ jobs:
             ExecutorTests.test_authority_preflight_rejects_unexpected_identity \
             ExecutorTests.test_authority_preflight_rejects_admin_and_maintain_roles \
             ExecutorTests.test_authority_preflight_rejects_other_board \
-            ExecutorTests.test_authority_preflight_preserves_remote_deferral
+            ExecutorTests.test_authority_preflight_preserves_remote_deferral \
+            ExecutorTests.test_authority_preflight_rejects_read_only_board_before_worker \
+            ExecutorTests.test_authority_preflight_rejects_changed_board_authority \
+            ExecutorTests.test_authority_preflight_rejects_invalid_board_node_without_graphql \
+            ExecutorTests.test_authority_preflight_preserves_board_permission_deferral
 
       - name: The deployer suite
         run: bash bin/test-deploy.sh

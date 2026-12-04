@@ -45,6 +45,11 @@ MAX_STDOUT = 256 * 1024
 MAX_STDERR = 64 * 1024
 IDENTITY = re.compile(r"[0-9a-f]{32}")
 SHA = re.compile(r"[0-9a-f]{40}")
+PROJECT_NODE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+PROJECT_AUTHORITY_QUERY = (
+    "query($id:ID!){node(id:$id){... on ProjectV2{id number viewerCanUpdate "
+    "owner{... on User{login} ... on Organization{login}}}}}"
+)
 
 
 class RuntimeError_(RuntimeError):
@@ -525,8 +530,27 @@ class OperatorExecutor:
             "project", "view", self.board_number, "--owner", self.board_owner,
             "--format", "json"])
         number = project.get("number") if type(project) is dict else None
+        project_id = project.get("id") if type(project) is dict else None
         if number != int(self.board_number):
             raise RuntimeError_("operator board identity differs from admitted board")
+        if type(project_id) is not str or not PROJECT_NODE.fullmatch(project_id):
+            raise RuntimeError_("operator board has invalid node identity")
+
+        authority = self._authority_json([
+            "api", "graphql", "-f", "query=" + PROJECT_AUTHORITY_QUERY,
+            "-F", "id=" + project_id])
+        try:
+            node = authority["data"]["node"]
+            board_login = node["owner"]["login"]
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError_("operator board authority response is incomplete") from exc
+        if (type(node) is not dict or node.get("id") != project_id or
+                node.get("number") != int(self.board_number) or
+                type(board_login) is not str or
+                board_login.casefold() != self.board_owner.casefold()):
+            raise RuntimeError_("operator board authority differs from admitted board")
+        if node.get("viewerCanUpdate") is not True:
+            raise RuntimeError_("operator board must be writable by the restricted worker")
 
         return {"login": login, "repository_permission": role,
                 "repository_role": role_name, "board_owner": self.board_owner,

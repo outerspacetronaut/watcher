@@ -528,7 +528,19 @@ if [ "$#" -eq 2 ] && [ "$1" = "api" ] && [ "$2" = "repos/outerspacetronaut/watch
     exit 0
 fi
 if [ "$#" -eq 5 ] && [ "$1" = "project" ] && [ "$2" = "view" ] && [ "$3" = "3" ] && [ "$4" = "--owner=fixture-owner" ] && [ "$5" = "--format=json" ]; then
-    printf '%s\n' '{"number":3}'
+    printf '%s\n' '{"id":"PVT_fixture_board","number":3}'
+    exit 0
+fi
+if [ "$#" -eq 6 ] && [ "$1" = "api" ] && [ "$2" = "graphql" ] && [ "$3" = "-f" ] && [ "$5" = "-F" ] && [ "$6" = "id=PVT_fixture_board" ]; then
+    board_permission=write
+    [ -f "${0%/*}/.board-permission" ] && IFS= read -r board_permission < "${0%/*}/.board-permission"
+    if [ "$board_permission" = "defer" ]; then
+        printf '%s\n' 'simulated board authority deferral' >&2
+        exit 75
+    fi
+    can_update=true
+    [ "$board_permission" = "read" ] && can_update=false
+    printf '{"data":{"node":{"id":"PVT_fixture_board","number":3,"viewerCanUpdate":%s,"owner":{"login":"fixture-owner"}}}}\n' "$can_update"
     exit 0
 fi
 if [ "$#" -eq 4 ] && [ "$1" = "repo" ] && [ "$2" = "view" ] && [ "$3" = "outerspacetronaut/watcher" ] && [ "$4" = "--json=nameWithOwner" ]; then
@@ -565,6 +577,7 @@ exit 90
         operator_scope=dict(repo='outerspacetronaut/watcher',card=7,sha=operator_sha,login='fixture-worker',
                             checkout=operator_checkout,board_owner='fixture-owner',board_number=3)
         authority_permission = operator_tools_root/'usr/bin/.authority-permission'
+        board_permission = operator_tools_root/'usr/bin/.board-permission'
         authority_marker = profile/'model-work/authority-unexpected'
         authority_ask = ['/usr/bin/python3','-I','-S','-c',
                          "open('/work/authority-unexpected','w').write('ran')"]
@@ -579,6 +592,17 @@ exit 90
         check(not authority_marker.exists(),
               'administrator authority refuses bridge before model launch')
         authority_permission.write_text('write\n')
+        board_permission.write_text('read\n')
+        finish(start(profile, authority_ask, network=True, model_profile=True,
+                     operator=operator_scope, tools_root=operator_tools_root), expected=78)
+        check(not authority_marker.exists(),
+              'read-only board authority refuses bridge before model launch')
+        board_permission.write_text('defer\n')
+        finish(start(profile, authority_ask, network=True, model_profile=True,
+                     operator=operator_scope, tools_root=operator_tools_root), expected=75)
+        check(not authority_marker.exists(),
+              'board authority exit75 defers without starting model')
+        board_permission.write_text('write\n')
         operator_probe = """import os,pathlib,subprocess
 assert os.environ['WATCHER_OPERATOR_MAILBOX'].startswith('/state/watcher-operator-')
 assert len(os.environ['WATCHER_OPERATOR_RUN_ID'])==32

@@ -163,7 +163,9 @@ class ExecutorTests(unittest.TestCase):
 
     @staticmethod
     def authority_capture(permission="write", role_name="write",
-                          login="restricted-worker", board_number=3, deferred=False):
+                          login="restricted-worker", board_number=3, deferred=False,
+                          board_id="PVT_restricted_board", board_owner="owner",
+                          viewer_can_update=True, graphql_deferred=False):
         calls = []
         def capture(command, **kw):
             calls.append(command)
@@ -176,7 +178,14 @@ class ExecutorTests(unittest.TestCase):
                 return 0, json.dumps({
                     "permission": permission, "role_name": role_name}).encode(), b""
             if "project view 3" in joined:
-                return 0, json.dumps({"number": board_number}).encode(), b""
+                return 0, json.dumps({"id": board_id, "number": board_number}).encode(), b""
+            if "api graphql" in joined:
+                if graphql_deferred:
+                    return 75, b"", b"temporary"
+                return 0, json.dumps({"data": {"node": {
+                    "id": board_id, "number": board_number,
+                    "viewerCanUpdate": viewer_can_update,
+                    "owner": {"login": board_owner}}}}).encode(), b""
             raise AssertionError("unexpected authority call: " + joined)
         return calls, capture
 
@@ -187,7 +196,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(result, {
             "login": "restricted-worker", "repository_permission": "write",
             "repository_role": "write", "board_owner": "owner", "board_number": 3})
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
 
     def test_authority_preflight_rejects_unexpected_identity(self):
         calls, capture = self.authority_capture(login="administrator")
@@ -221,6 +230,35 @@ class ExecutorTests(unittest.TestCase):
             with self.assertRaisesRegex(OperatorDeferred, "deferred"):
                 self.make(root, capture).verify_authority()
         self.assertEqual(len(calls), 1)
+
+    def test_authority_preflight_rejects_read_only_board_before_worker(self):
+        calls, capture = self.authority_capture(viewer_can_update=False)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(RuntimeError_, "must be writable"):
+                self.make(root, capture).verify_authority()
+        self.assertEqual(len(calls), 4)
+
+    def test_authority_preflight_rejects_changed_board_authority(self):
+        calls, capture = self.authority_capture(board_owner="other-owner")
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(RuntimeError_, "authority differs"):
+                self.make(root, capture).verify_authority()
+        self.assertEqual(len(calls), 4)
+
+    def test_authority_preflight_rejects_invalid_board_node_without_graphql(self):
+        calls, capture = self.authority_capture(board_id="not a node")
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(RuntimeError_, "invalid node identity"):
+                self.make(root, capture).verify_authority()
+        self.assertEqual(len(calls), 3)
+
+    def test_authority_preflight_preserves_board_permission_deferral(self):
+        from operator_runtime import OperatorDeferred
+        calls, capture = self.authority_capture(graphql_deferred=True)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(OperatorDeferred, "deferred"):
+                self.make(root, capture).verify_authority()
+        self.assertEqual(len(calls), 4)
 
     def test_jq_runs_without_operator_home_or_github_environment(self):
         calls = []

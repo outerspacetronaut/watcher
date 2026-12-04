@@ -67,10 +67,11 @@ enable, or restart a service. The launch must also supply the exact repository,
 current card, expected commit, checkout below `model-work`, expected worker
 login, board owner, and board number. Before creating the mailbox or launching
 the model, the parent verifies that GitHub reports the exact login, repository
-role `write`, and exact board number for the admitted owner. An `admin` or
-`maintain` repository role fails closed; an authority preflight that returns
-the reserved transient exit 75 defers the whole launch with exit 75 and starts
-no worker. This is a runtime fail-closed check, not proof that the identity has
+role `write`, exact board node and owner, and `viewerCanUpdate` for that board.
+An `admin` or `maintain` repository role, a read-only board, or changed board
+identity fails closed; an authority preflight that returns the reserved transient
+exit 75 defers the whole launch with exit 75 and starts no worker. This is a
+runtime fail-closed check, not proof that the identity has
 no authority elsewhere; the real restricted identity still requires separate
 qualification. The dependency-free authority cases run in CI with the existing
 operator policy and mailbox checks. The parent retains GitHub configuration
