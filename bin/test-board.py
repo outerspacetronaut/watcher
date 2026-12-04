@@ -669,5 +669,60 @@ check("one clear line naming BOARD_OWNER, on stderr",
       "BOARD_OWNER is required" in real.stderr, real.stderr)
 check("never queries any board — nothing at all on stdout", real.stdout == "", real.stdout)
 
+print("26. isolated operator repository scope binds an exact issue URL on a mixed board")
+mixed = [
+    {"item": "OTHER", "number": 7, "title": "other",
+     "url": "https://github.com/another/project/issues/7", "state": "OPEN", "labels": [],
+     "status": "In progress", "priority": None, "stage": "Building"},
+    {"item": "RIGHT", "number": 7, "title": "right",
+     "url": "https://github.com/outerspacetronaut/watcher/issues/7", "state": "OPEN", "labels": [],
+     "status": "In progress", "priority": None, "stage": "Building"},
+]
+os.environ["WATCHER_BOARD_REPO_SCOPE"] = "outerspacetronaut/watcher"
+check("whole-board rows are reduced to the admitted repository",
+      [row["item"] for row in board._scoped_items(mixed)] == ["RIGHT"],
+      board._scoped_items(mixed))
+original_items, original_project, original_gh = board.items, board.project, board.gh
+mutations = []
+board.items = lambda fresh=False: board._scoped_items(mixed)
+board.project = lambda fresh=False: (
+    {"id": "PROJECT"}, {board.STAGE_FIELD: {"id": "FIELD", "options": [
+        {"id": "OPTION", "name": "Building"}]}})
+board.gh = lambda query, **kwargs: mutations.append(kwargs) or {}
+name, selected = board.set_option("7", board.STAGE_FIELD, "Building")
+check("same-number mutation selects the exact admitted issue URL",
+      name == "Building" and selected["item"] == "RIGHT" and
+      mutations[-1]["i"] == "RIGHT", (name, selected, mutations))
+mixed[:] = [mixed[0]]
+try:
+    board.set_option("7", board.STAGE_FIELD, "Building")
+    wrong_repo_died = False
+except SystemExit:
+    wrong_repo_died = True
+check("same-number card from another repository is refused, never mutated",
+      wrong_repo_died and len(mutations) == 1, mutations)
+del os.environ["WATCHER_BOARD_REPO_SCOPE"]
+mixed[:] = [
+    {"item": "OTHER", "number": 7, "title": "other",
+     "url": "https://github.com/another/project/issues/7", "state": "OPEN", "labels": [],
+     "status": "In progress", "priority": None, "stage": "Building"},
+    {"item": "RIGHT", "number": 7, "title": "right",
+     "url": "https://github.com/outerspacetronaut/watcher/issues/7", "state": "OPEN", "labels": [],
+     "status": "In progress", "priority": None, "stage": "Building"},
+]
+check("ordinary deployments preserve their historical first-number match when scope is unset",
+      board._issue_item("7")["item"] == "OTHER")
+board.items, board.project, board.gh = original_items, original_project, original_gh
+
+print("27. malformed isolated repository scope fails closed")
+os.environ["WATCHER_BOARD_REPO_SCOPE"] = "outerspacetronaut/watcher/extra"
+try:
+    board._repo_scope()
+    malformed_died = False
+except SystemExit:
+    malformed_died = True
+check("malformed owner/repository is rejected", malformed_died)
+del os.environ["WATCHER_BOARD_REPO_SCOPE"]
+
 print(f"{count} cases, {'all passed' if not fails else 'FAILURES ABOVE'}")
 sys.exit(fails)

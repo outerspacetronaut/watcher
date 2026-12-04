@@ -17,6 +17,10 @@ import struct
 import subprocess
 import sys
 import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from operator_runtime import OperatorExecutor, OperatorParent, RuntimeError_ as OperatorRuntimeError
 
 
 ROOT = Path(__file__).resolve().parent
@@ -72,7 +76,7 @@ def model_identity():
     return uid, gid, etc
 
 
-def command(network, info_fd, block_fd, argv, model_profile=False):
+def command(network, info_fd, block_fd, argv, model_profile=False, operator_env=None):
     for name in ("home", "work", "state", "tmp", "etc"):
         checked_dir(PROFILE / name)
     for path in (TOOLS, RELEASE, CODEX):
@@ -82,6 +86,11 @@ def command(network, info_fd, block_fd, argv, model_profile=False):
         # Refuse incomplete packages before starting a model or bubblewrap.
         for name in ("codex", "codex-code-mode-host", "codex-exec-server"):
             checked_executable(CODEX / name)
+    if operator_env:
+        if not model_profile:
+            raise RuntimeError("operator bridge requires the credential-free model profile")
+        for name in ("gh", "git", "board"):
+            checked_executable(RELEASE / "deploy/w530-pilot/operator-tools" / name)
     # Model execution gets its own writable roots. Only the existing native
     # ChatGPT state is shared; the operator home (including gh auth) is absent.
     prefix = "model-" if model_profile else ""
@@ -115,7 +124,8 @@ def command(network, info_fd, block_fd, argv, model_profile=False):
            "--bind", str(roots["state"]), "/state",
            "--bind", str(roots["tmp"]), "/tmp",
            "--setenv", "HOME", "/home/watcher",
-           "--setenv", "PATH", "/opt/tools/bin:/opt/codex:/usr/bin:/bin",
+           "--setenv", "PATH", (("/opt/watcher/deploy/w530-pilot/operator-tools:" if operator_env else "") +
+                                  "/opt/tools/bin:/opt/codex:/usr/bin:/bin"),
            "--setenv", "LANG", "C.UTF-8",
            "--setenv", "XDG_RUNTIME_DIR", runtime,
            "--setenv", "XDG_CONFIG_HOME", "/home/watcher/.config",
@@ -125,6 +135,15 @@ def command(network, info_fd, block_fd, argv, model_profile=False):
            "--setenv", "BROWSER", "/bin/false",
            "--setenv", "WATCHER_HOME", "/opt/watcher",
            "--chdir", "/work"]
+    allowed = {"WATCHER_OPERATOR_MAILBOX", "WATCHER_OPERATOR_RUN_ID",
+               "WATCHER_OPERATOR_DEADLINE"}
+    if operator_env:
+        if set(operator_env) != allowed or any(
+                type(value) is not str or not value or "\0" in value
+                for value in operator_env.values()):
+            raise RuntimeError("invalid trusted operator environment")
+        for key in sorted(allowed):
+            out += ["--setenv", key, operator_env[key]]
     if auth is not None:
         out += ["--bind", str(auth), "/home/watcher/.codex"]
     if network:
@@ -392,9 +411,46 @@ def stop(child):
     child.wait()
 
 
+def create_operator(args):
+    """Create one retained mailbox and fixed outer executor; never a service."""
+    if not getattr(args, "operator_bridge", False):
+        return None, None
+    if not args.model_profile or not args.network:
+        raise RuntimeError("operator bridge requires --model-profile and --network")
+    required = (args.operator_repo, args.operator_card, args.operator_sha,
+                args.operator_checkout, args.board_owner, args.board_number)
+    if any(value is None for value in required):
+        raise RuntimeError("operator bridge requires explicit repo/card/SHA/checkout/board scope")
+    model_state = checked_dir(PROFILE / "model-state")
+    model_work = checked_dir(PROFILE / "model-work").resolve()
+    checkout = Path(args.operator_checkout).resolve()
+    if checkout == model_work or not checkout.is_relative_to(model_work):
+        raise RuntimeError("operator checkout must be a child of the isolated model work root")
+    run_id = uuid.uuid4().hex
+    name = "watcher-operator-" + run_id
+    path = model_state / name
+    path.mkdir(mode=0o700)
+    path.chmod(0o700)
+    deadline = time.monotonic() + min(1800, args.seconds + 20)
+    executor = OperatorExecutor(
+        checkout, RELEASE, args.operator_repo, args.operator_card,
+        args.operator_sha, gh_config=PROFILE / "home/.config/gh",
+        board_owner=args.board_owner, board_number=args.board_number,
+        gh_path=str(TOOLS / "usr/bin/gh"), timeout=min(120, args.seconds))
+    parent = OperatorParent(path, executor, run_id, deadline)
+    environment = {
+        "WATCHER_OPERATOR_MAILBOX": "/state/" + name,
+        "WATCHER_OPERATOR_RUN_ID": run_id,
+        "WATCHER_OPERATOR_DEADLINE": str(deadline),
+    }
+    return parent, environment
+
+
 def run(args):
     child = helper = None
     model_network = None
+    operator = None
+    execution_deadline = [None]
     fds = []
     interrupted = [None]
 
@@ -404,12 +460,23 @@ def run(args):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
     try:
+        operator, operator_env = create_operator(args)
         info_r, info_w = os.pipe()
         block_r, block_w = os.pipe()
         fds += [info_r, info_w, block_r, block_w]
-        argv = command(args.network, info_w, block_r, args.command, args.model_profile)
+        argv = command(args.network, info_w, block_r, args.command,
+                       args.model_profile, operator_env)
         check_cancel(interrupted)
         child = subprocess.Popen(argv, pass_fds=(info_w, block_r) if args.network else ())
+        if operator is not None:
+            def operator_owner_alive():
+                check_cancel(interrupted)
+                if child.poll() is not None:
+                    raise OperatorRuntimeError("isolated operator owner exited")
+                if (execution_deadline[0] is not None and
+                        time.monotonic() >= execution_deadline[0]):
+                    raise OperatorRuntimeError("isolated operator execution deadline exceeded")
+            operator.executor.owner_alive = operator_owner_alive
         os.close(info_w); fds.remove(info_w)
         os.close(block_r); fds.remove(block_r)
         if args.network:
@@ -444,16 +511,23 @@ def run(args):
             if model_network is not None:
                 model_network.ready(helper)
             check_cancel(interrupted)
-            os.write(block_w, b"G")
         started = time.monotonic()
+        execution_deadline[0] = started + args.seconds
+        if args.network:
+            # The clock/deadline assignment above is another cancellation boundary.
+            # Never release the sandbox after a signal observed there.
+            check_cancel(interrupted)
+            os.write(block_w, b"G")
         while child.poll() is None:
             if interrupted[0] is not None:
                 return 128 + interrupted[0]
-            if time.monotonic() - started >= args.seconds:
+            if time.monotonic() >= execution_deadline[0]:
                 print("isolated command reached its finite deadline", file=sys.stderr)
                 return 124
             if helper is not None and helper.poll() is not None:
                 raise RuntimeError("sandbox network helper exited during execution")
+            if operator is not None and child.poll() is None:
+                operator.service_once()
             time.sleep(0.1)
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     except Cancelled as exc:
@@ -465,6 +539,8 @@ def run(args):
         stop(helper)
         if model_network is not None:
             model_network.close()
+        if operator is not None:
+            operator.close()
         for fd in fds:
             os.close(fd)
 
@@ -474,6 +550,14 @@ def main():
     p.add_argument("--network", action="store_true", help="private slirp network; host loopback disabled")
     p.add_argument("--model-profile", action="store_true",
                    help="separate model roots; share only private-profile ChatGPT state, never operator GitHub auth")
+    p.add_argument("--operator-bridge", action="store_true",
+                   help="opt-in bounded outer operator bridge; retains its mailbox evidence")
+    p.add_argument("--operator-repo")
+    p.add_argument("--operator-card", type=int)
+    p.add_argument("--operator-sha")
+    p.add_argument("--operator-checkout")
+    p.add_argument("--board-owner")
+    p.add_argument("--board-number", type=int)
     p.add_argument("--seconds", type=int, default=120)
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()

@@ -104,6 +104,45 @@ STATUS_FIELD = "Status"
 STUCK_STATUS = "Stuck - Needs help"
 
 
+def _repo_scope():
+    """Return the optional exact repository boundary for the isolated operator route."""
+    value = os.environ.get("WATCHER_BOARD_REPO_SCOPE", "").strip()
+    if not value:
+        return ""
+    if (value.count("/") != 1 or any(ch.isspace() for ch in value) or
+            not all(re.fullmatch(r"[A-Za-z0-9_.-]+", part or " ")
+                    for part in value.split("/"))):
+        sys.exit("board.py: WATCHER_BOARD_REPO_SCOPE must be an exact owner/repository")
+    return value
+
+
+def _scoped_items(rows):
+    """Hide every project item outside the admitted repository when scope is enabled."""
+    scope = _repo_scope()
+    if not scope:
+        return rows
+    prefix = f"https://github.com/{scope}/issues/"
+    return [row for row in rows if isinstance(row.get("url"), str)
+            and row["url"].startswith(prefix)]
+
+
+def _issue_item(issue, *, fresh=False):
+    """Resolve one issue, by exact URL under operator scope and by number otherwise."""
+    number = issue_num(issue)
+    rows = items(fresh=fresh)
+    scope = _repo_scope()
+    if not scope:
+        match = next((row for row in rows if row["number"] == number), None)
+        if not match:
+            sys.exit(f"board.py: issue #{number} is not on the board")
+        return match
+    expected = f"https://github.com/{scope}/issues/{number}"
+    matches = [row for row in rows if row.get("url") == expected]
+    if len(matches) != 1:
+        sys.exit(f"board.py: exact issue {expected} is not on the admitted board exactly once")
+    return matches[0]
+
+
 def _board_url():
     return f"https://github.com/users/{_require_owner()}/projects/{NUMBER}"
 
@@ -499,13 +538,13 @@ def items(fresh=False):
     if not fresh and sec > 0:
         cached = _cache_read(name, sec)
         if cached is not None:
-            return cached
+            return _scoped_items(cached)
 
     def _refill():
         if not fresh and sec > 0:
             cached = _cache_read(name, sec)
             if cached is not None:
-                return cached
+                return _scoped_items(cached)
         if fresh:
             # `show` is the one caller of `items(fresh=True)` (cmd_show), and its whole
             # contract is to fail loud rather than ever serve a stale answer — the
@@ -518,10 +557,10 @@ def items(fresh=False):
             try:
                 out = _items_live()
             except RateLimitError as e:
-                return _stale_or_die(name, e, "board")
+                return _scoped_items(_stale_or_die(name, e, "board"))
         if sec > 0:
             _cache_write(name, out)
-        return out
+        return _scoped_items(out)
 
     if not fresh and sec > 0:
         return _with_lock(name, _refill)
@@ -627,9 +666,7 @@ def set_option(issue, field_name, value):
     if not opt:
         sys.exit(f"board.py: no '{field_name}' option {value!r}. Have: "
                  + " | ".join(o["name"] for o in f["options"]))
-    it = next((i for i in items() if i["number"] == issue_num(issue)), None)
-    if not it:
-        sys.exit(f"board.py: issue #{issue} is not on the board")
+    it = _issue_item(issue)
     m = """mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{
       projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }"""
     gh(m, p=proj["id"], i=it["item"], f=f["id"], o=opt["id"])
@@ -938,9 +975,7 @@ def clear_stage(issue):
     f = fields.get(STAGE_FIELD)
     if not f:
         return 0
-    it = next((i for i in items() if i["number"] == issue_num(issue)), None)
-    if not it:
-        sys.exit(f"board.py: issue #{issue} is not on the board")
+    it = _issue_item(issue)
     if it.get("stage"):
         gh(CLEAR_FIELD, p=proj["id"], i=it["item"], f=f["id"])
     print(f"#{issue} stage → (none)")
@@ -1043,7 +1078,7 @@ def cmd_notify(issue, kind, detail=""):
     if not notify.enabled():
         return 0
     try:
-        it = next((i for i in items() if i["number"] == issue_num(issue)), None)
+        it = _issue_item(issue)
     except SystemExit:  # a board outage must not fail a notification; post without a title
         it = None
     if not it:
@@ -1062,7 +1097,10 @@ def issue_num(v):
 def cmd_unclaim(issue):
     """Drop a leaked `in-flight` label. A tick that dies mid-claim strands its card."""
     n = issue_num(issue)
-    r = subprocess.run(["gh", "issue", "edit", str(n), "--remove-label", "in-flight"],
+    command = ["gh", "issue", "edit", str(n), "--remove-label", "in-flight"]
+    if _repo_scope():
+        command.extend(["--repo", _repo_scope()])
+    r = subprocess.run(command,
                        capture_output=True, text=True)
     if r.returncode:
         sys.exit(f"board.py: could not unclaim #{n}: {r.stderr.strip()[:200]}")
@@ -1085,9 +1123,7 @@ def cmd_show(issue):
     # alert on a card that actually shipped. `show` is called once per tick claim and once
     # per tick exit — never the hot polling path `list`/`queue`/`dump` are — so paying for a
     # live call here costs nothing and removes the risk entirely.
-    it = next((i for i in items(fresh=True) if i["number"] == issue_num(issue)), None)
-    if not it:
-        sys.exit(f"board.py: issue #{issue} is not on the board")
+    it = _issue_item(issue, fresh=True)
     print(json.dumps(it, indent=2))
     return 0
 

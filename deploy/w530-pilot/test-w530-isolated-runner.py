@@ -70,7 +70,8 @@ def descendants(pid):
     return found
 
 
-def start(profile, argv, network=False, fault=None, seconds=30, guarded=False, model_profile=False, native_root=None):
+def start(profile, argv, network=False, fault=None, seconds=30, guarded=False,
+          model_profile=False, native_root=None, operator=None):
     # Override the profile in the trusted operator test process only. The public
     # launcher exposes no arbitrary host mount or profile selection switch.
     code = (
@@ -92,7 +93,17 @@ def start(profile, argv, network=False, fault=None, seconds=30, guarded=False, m
         )
     elif fault == "helper-ready":
         code += "m.ModelNetwork.ready=lambda *a: (_ for _ in ()).throw(RuntimeError('injected helper readiness failure')); "
-    args = (["--network"] if network else []) + (["--model-profile"] if model_profile else []) + ["--seconds", str(seconds), "--"] + argv
+    operator_args = []
+    if operator is not None:
+        operator_args = ["--operator-bridge", "--operator-repo", operator["repo"],
+                         "--operator-card", str(operator["card"]),
+                         "--operator-sha", operator["sha"],
+                         "--operator-checkout", str(operator["checkout"]),
+                         "--board-owner", operator["board_owner"],
+                         "--board-number", str(operator["board_number"])]
+    args = ((["--network"] if network else []) +
+            (["--model-profile"] if model_profile else []) + operator_args +
+            ["--seconds", str(seconds), "--"] + argv)
     code += f"sys.argv=['runner']+{args!r}; sys.exit(m.main())"
     launch = [sys.executable, "-I", "-S", "-c", code]
     if guarded:
@@ -305,11 +316,58 @@ def test_readiness_cancellation():
     check(stopped == [child,helper] and closed == [True], 'readiness cancellation joins children then closes namespace pins')
 
 
+def test_pre_release_clock_cancellation():
+    runner = load_launcher()
+    child, helper = Mock(), Mock()
+    child.poll.return_value = 0
+    child.returncode = 0
+    helper.poll.return_value = None
+    writes, stopped, closed, handlers = [], [], [], {}
+    class Pins:
+        def __init__(self, pid, interrupted): self.interrupted = interrupted
+        def start_helper(self, *args): return helper
+        def ready(self, helper): pass
+        def close(self): closed.append(True)
+    ticks = [0]
+    def clock():
+        ticks[0] += 1
+        # The first call establishes the network-startup deadline. The second is
+        # the post-readiness execution deadline immediately before G is released.
+        if ticks[0] == 2:
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return 100.0
+    def record_stop(process):
+        stopped.append("child" if process is child else
+                       "helper" if process is helper else "unexpected")
+    with contextlib.ExitStack() as stack:
+        for target, name, value in [
+                (runner, 'command', lambda *a:['unused']),
+                (runner, 'ModelNetwork', Pins),
+                (runner, 'network_policy', lambda *a:None),
+                (runner, 'read_json_object', lambda *a:{'child-pid':4242}),
+                (runner, 'read_ready', lambda *a:b'1'),
+                (runner, 'stop', record_stop),
+                (runner.subprocess, 'Popen', lambda *a,**kw:child),
+                (runner.signal, 'signal', lambda sig, handler: handlers.__setitem__(sig, handler)),
+                (runner.time, 'monotonic', clock),
+                (runner.os, 'write', lambda fd,data:writes.append(data) or len(data))]:
+            stack.enter_context(patch.object(target, name, value))
+        result = runner.run(SimpleNamespace(network=True, model_profile=True,
+                                            command=['unused'], seconds=1))
+    check(result == 143 and not writes,
+          'cancellation during deadline initialization withholds G')
+    check(stopped == ['child', 'helper'],
+          'deadline-boundary cancellation joins both owned children')
+    check(closed == [True],
+          'deadline-boundary cancellation closes namespace pins after joined children')
+
+
 def main():
     test_identity_stream()
     test_process_disappearance()
     test_namespace_pins()
     test_readiness_cancellation()
+    test_pre_release_clock_cancellation()
     with private_fixture() as profile:
         for name in ("home", "work", "state", "tmp", "etc"):
             (profile / name).mkdir(mode=0o700)
@@ -444,6 +502,36 @@ print('NATIVE_WORKSPACE_PASS')
         check('NATIVE_WORKSPACE_PASS' in out, 'native workspace sandbox permits only workspace and inherits no setup descriptors')
         check((profile/'model-work/native-workspace-allowed').read_text()=='allowed', 'native workspace write persists in model root')
         check((profile/'home/.codex/native-state-canary').read_text()==auth_before, 'native workspace cannot mutate mounted authentication state')
+
+        operator_checkout = profile / 'model-work/operator-fixture'
+        operator_checkout.mkdir()
+        subprocess.run(['git','init','-q','-b','card-7'],cwd=operator_checkout,check=True)
+        subprocess.run(['git','config','user.email','fixture@example.invalid'],cwd=operator_checkout,check=True)
+        subprocess.run(['git','config','user.name','Fixture'],cwd=operator_checkout,check=True)
+        (operator_checkout/'README').write_text('fixture\n')
+        subprocess.run(['git','add','README'],cwd=operator_checkout,check=True)
+        subprocess.run(['git','commit','-qm','fixture'],cwd=operator_checkout,check=True)
+        operator_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=operator_checkout,text=True).strip()
+        operator_scope=dict(repo='outerspacetronaut/watcher',card=7,sha=operator_sha,
+                            checkout=operator_checkout,board_owner='fixture-owner',board_number=3)
+        operator_probe = """import os,pathlib,subprocess
+assert os.environ['WATCHER_OPERATOR_MAILBOX'].startswith('/state/watcher-operator-')
+assert len(os.environ['WATCHER_OPERATOR_RUN_ID'])==32
+assert not pathlib.Path('/home/watcher/.config/gh/hosts.yml').exists()
+result=subprocess.run(['gh','repo','view','--json','nameWithOwner','--jq','.nameWithOwner'],capture_output=True,text=True,timeout=15)
+assert result.returncode==0,(result.returncode,result.stdout,result.stderr)
+assert result.stdout.strip()=='outerspacetronaut/watcher',result.stdout
+print('OPERATOR_BRIDGE_PASS')
+"""
+        out, _ = finish(start(profile, ['/usr/bin/python3','-I','-S','-c',operator_probe],
+                              network=True, model_profile=True, operator=operator_scope))
+        check('OPERATOR_BRIDGE_PASS' in out,
+              'isolated model uses bounded outer mailbox and credential-free jq result')
+        retained=list((profile/'model-state').glob('watcher-operator-*'))
+        check(len(retained)==1 and any(retained[0].iterdir()),
+              'operator mailbox evidence is retained after joined model exit')
+        check((operator_config/'hosts.yml').read_text()=='SYNTHETIC_OPERATOR_GITHUB_CANARY',
+              'outer operator route does not expose or alter credential state')
 
         # Missing or symlinked roots fail before bubblewrap or the ask starts.
         (profile / "model-state").rename(profile / "model-state-retained")

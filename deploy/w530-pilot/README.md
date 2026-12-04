@@ -45,6 +45,39 @@ Inside a reviewed immutable fixture release, select `WATCHER_CODEX` as
 selection. The outer trusted launcher owns admission descriptors and joins the
 native process; the CLI itself is not the admission owner.
 
+## Opt-in operator bridge
+
+`--operator-bridge` adds a bounded mailbox between the credential-free model
+profile and a fixed trusted parent. It is off by default and does not install,
+enable, or restart a service. The launch must also supply the exact repository,
+current card, expected commit, checkout below `model-work`, board owner, and board
+number. The parent retains GitHub configuration outside every model mount and
+passes the model only a mode-700 mailbox path, a random run ID, and a finite
+deadline.
+
+The model-side `gh`, `git`, and `board` commands are fixed wrappers. The parent
+accepts only the reviewed allowlist, binds issue operations to the current card,
+binds PR/workflow operations to exact heads, and allows a push only from a clean
+fast-forward current-card branch. Board reads are reduced to the admitted
+repository and mutations resolve the exact issue URL, so another repository's
+same-number card on a shared project cannot be selected. Ordinary Watcher board
+processes keep their existing whole-project behavior when the opt-in repository
+scope is unset.
+
+GitHub output is size-bounded and decoded as UTF-8. A requested jq filter runs in
+a separate credential-free bubblewrap namespace containing only `/usr`, fresh
+`/proc`, `/dev`, `/tmp`, and an empty home; jq import/search paths cannot reach the
+operator filesystem. Every fixed command runs in an owned process group with
+bounded output and duration. Owner loss, the outer execution deadline, closed
+stdio, cancellation immediately before sandbox release, and a leader that exits
+before its descendants all trigger joined cleanup. Mailbox evidence is retained
+for reconciliation, but it is not an authorization token or a recovery backup.
+
+The operator bridge does not by itself qualify a worker identity, a real board
+flow, unattended dispatch, Diem delivery, review, CI, merge, or deployment. Do
+not point it at the current administrator credential for unattended model use.
+Those gates remain mandatory below.
+
 The sandbox sees `/usr`, public CA certificates, the tools, native executable,
 and release read-only. It receives a fresh environment, PID/mount/user/IPC/UTS/
 network/cgroup namespaces, minimal device nodes, and a private runtime directory.
