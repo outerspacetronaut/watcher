@@ -8,12 +8,15 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from unittest.mock import patch
+from unittest.mock import Mock
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent
 LAUNCHER = ROOT / "w530-isolated-runner.py"
@@ -81,11 +84,14 @@ def start(profile, argv, network=False, fault=None, seconds=30, guarded=False, m
     if fault == "policy":
         code += "m.network_policy=lambda *a: (_ for _ in ()).throw(RuntimeError('injected policy failure')); "
     elif fault == "cancel":
+        startup_root = profile / ('model-state' if model_profile else 'state')
         code += (
             "original=m.network_policy; "
-            f"marker=pathlib.Path({str(profile / 'state/startup')!r}); "
+            f"marker=pathlib.Path({str(startup_root / 'startup')!r}); "
             "m.network_policy=lambda *a: (marker.write_text('ready'),time.sleep(2),original(*a))[-1]; "
         )
+    elif fault == "helper-ready":
+        code += "m.ModelNetwork.ready=lambda *a: (_ for _ in ()).throw(RuntimeError('injected helper readiness failure')); "
     args = (["--network"] if network else []) + (["--model-profile"] if model_profile else []) + ["--seconds", str(seconds), "--"] + argv
     code += f"sys.argv=['runner']+{args!r}; sys.exit(m.main())"
     launch = [sys.executable, "-I", "-S", "-c", code]
@@ -215,13 +221,102 @@ def test_process_disappearance():
             raise AssertionError('permission failure silently treated as process exit')
 
 
+def test_namespace_pins():
+    runner = load_launcher()
+    for fault in (None, 'user-type', 'net-type', 'host-user', 'host-net', 'host-owner',
+                  'owner-uid', 'nonancestor', 'dead', 'changed', 'cancel', 'ioctl-error'):
+        closed = []
+        identities = {10: 100, 11: 200, 12: 300, 13: 400, 14: 300, 15: 500, 16: 500}
+        if fault == 'host-user': identities[12] = 100
+        if fault == 'host-net': identities[13] = 200
+        if fault == 'host-owner': identities[15] = 100
+        if fault == 'nonancestor': identities[16] = 100
+        paths = {'/proc/self/ns/user':10, '/proc/self/ns/net':11,
+                 '/proc/4242/ns/user':12, '/proc/4242/ns/net':13}
+        def ioctl(fd, op, *args):
+            if op == 0xb701: return 15
+            if op == 0xb702: return 16
+            if op == 0xb704:
+                args[0][:] = struct.pack('I', 12346 if fault == 'owner-uid' else 12345)
+                return 0
+            if op == 0xb703:
+                if fault == 'ioctl-error': raise PermissionError('uncertain namespace type')
+                if fault == 'user-type' and fd == 12: return 0x40000000
+                if fault == 'net-type' and fd == 13: return 0x10000000
+                return 0x40000000 if fd in (11,13) else 0x10000000
+            raise AssertionError(('unexpected ioctl', fd, op))
+        calls = [0]
+        def process(pid):
+            calls[0] += 1
+            return ('changed' if fault == 'changed' and calls[0] >= 3 else 'started', os.getpid())
+        with contextlib.ExitStack() as stack:
+            patches = [(runner.os, 'pidfd_open', lambda pid:9),
+                       (runner.os, 'set_inheritable', lambda *a:None),
+                       (runner.os, 'getuid', lambda:12345),
+                       (runner.os, 'open', lambda path, flags:paths[path]),
+                       (runner.os, 'close', closed.append),
+                       (runner.os, 'dup', lambda fd:14),
+                       (runner, 'process_key', process),
+                       (runner, 'namespace_key', lambda fd:(5, identities[fd])),
+                       (runner.fcntl, 'ioctl', ioctl),
+                       (runner.select, 'select', lambda *a:([9] if fault == 'dead' else [],[],[]))]
+            for target, name, value in patches: stack.enter_context(patch.object(target, name, value))
+            try:
+                pins = runner.ModelNetwork(4242, [signal.SIGTERM if fault == 'cancel' else None])
+            except (RuntimeError, PermissionError, runner.Cancelled):
+                if fault is None: raise
+                check(set(closed) == {9,10,11,12,13,15} | ({14,16} if fault in ('nonancestor','dead','changed','cancel') else set()),
+                      'namespace failure closes all owned handles: '+fault)
+            else:
+                check(fault is None, 'unsafe namespace pin rejected: '+str(fault))
+                pins.close()
+                check(set(closed) == {9,10,11,12,13,14,15,16}, 'successful namespace pins close after joined cleanup')
+
+
+def test_readiness_cancellation():
+    runner = load_launcher()
+    child, helper = Mock(), Mock()
+    child.poll.return_value = 0
+    child.returncode = 0
+    helper.poll.return_value = None
+    writes, stopped, closed = [], [], []
+    class Pins:
+        def __init__(self, pid, interrupted): self.interrupted = interrupted
+        def start_helper(self, *args): return helper
+        def ready(self, helper): self.interrupted[0] = signal.SIGTERM
+        def close(self): closed.append(True)
+    with contextlib.ExitStack() as stack:
+        for target, name, value in [
+                (runner, 'command', lambda *a:['unused']),
+                (runner, 'ModelNetwork', Pins),
+                (runner, 'network_policy', lambda *a:None),
+                (runner, 'read_json_object', lambda *a:{'child-pid':4242}),
+                (runner, 'read_ready', lambda *a:b'1'),
+                (runner, 'stop', stopped.append),
+                (runner.subprocess, 'Popen', lambda *a,**kw:child),
+                (runner.os, 'write', lambda fd,data:writes.append(data) or len(data))]:
+            stack.enter_context(patch.object(target, name, value))
+        handlers = {sig:signal.getsignal(sig) for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP)}
+        try:
+            result = runner.run(SimpleNamespace(network=True, model_profile=True, command=['unused'], seconds=1))
+        finally:
+            for sig, handler in handlers.items(): signal.signal(sig, handler)
+    check(result == 143 and not writes, 'cancellation during helper readiness withholds G')
+    check(stopped == [child,helper] and closed == [True], 'readiness cancellation joins children then closes namespace pins')
+
+
 def main():
     test_identity_stream()
     test_process_disappearance()
+    test_namespace_pins()
+    test_readiness_cancellation()
     with private_fixture() as profile:
         for name in ("home", "work", "state", "tmp", "etc"):
             (profile / name).mkdir(mode=0o700)
         shutil.copytree(ROOT / "profile/etc", profile / "etc", dirs_exist_ok=True)
+        shutil.copytree(profile / 'etc', profile / 'model-etc')
+        (profile / 'model-etc/passwd').write_text(f'watcher:x:{os.getuid()}:{os.getgid()}:Watcher:/home/watcher:/bin/bash\n')
+        (profile / 'model-etc/group').write_text(f'watcher:x:{os.getgid()}:\n')
         (profile / "home/.codex").mkdir(mode=0o700)
         offline = """import os,pathlib,socket
 assert not pathlib.Path('/home/semeiotike').exists()
@@ -276,6 +371,80 @@ print('MODEL_PROFILE_PASS')
         check((operator_config / "hosts.yml").read_text() == "SYNTHETIC_OPERATOR_GITHUB_CANARY",
               "operator GitHub canary remains unchanged")
 
+        identity_probe = f"""import os,pathlib,stat,errno
+assert os.getuid()=={os.getuid()} and os.getgid()=={os.getgid()}
+assert os.environ['XDG_RUNTIME_DIR']=='/run/user/{os.getuid()}'
+assert pathlib.Path('/etc/passwd').read_text()=={'watcher:x:'+str(os.getuid())+':'+str(os.getgid())+':Watcher:/home/watcher:/bin/bash'+chr(10)!r}
+assert pathlib.Path('/etc/group').read_text()=={'watcher:x:'+str(os.getgid())+':'+chr(10)!r}
+assert not any(os.isatty(fd) for fd in (0,1,2))
+expected={{'null':(1,3),'zero':(1,5),'full':(1,7),'random':(1,8),'urandom':(1,9),'tty':(5,0)}}
+names={{p.name for p in pathlib.Path('/dev').iterdir()}}
+assert names <= set(expected)|{{'pts','ptmx','shm','fd','stdin','stdout','stderr','core'}},names
+core=pathlib.Path('/dev/core')
+assert stat.S_ISLNK(core.lstat().st_mode) and os.readlink(core)=='/proc/kcore'
+core_fd=None
+try:core_fd=os.open(core,os.O_RDONLY|os.O_NONBLOCK)
+except OSError as error:assert error.errno in (errno.EACCES,errno.EPERM),error
+else:raise AssertionError('kernel core alias unexpectedly readable; no data read')
+finally:
+ if core_fd is not None:os.close(core_fd)
+for name,rdev in expected.items():
+ value=pathlib.Path('/dev',name).lstat();assert stat.S_ISCHR(value.st_mode)
+ assert (os.major(value.st_rdev),os.minor(value.st_rdev))==rdev
+try:os.open('/dev/tty',os.O_RDONLY|os.O_NONBLOCK|os.O_NOCTTY)
+except OSError as error:assert error.errno==errno.ENXIO,error
+else:raise AssertionError('unexpected controlling terminal')
+for forbidden in ('snd','dri','input','net','console','mem','port','sda','vda'):
+ assert not pathlib.Path('/dev',forbidden).exists(),forbidden
+assert not list(pathlib.Path('/dev').glob('video*'))
+print('MODEL_IDENTITY_DEVICE_PASS')
+"""
+        out, _ = finish(start(profile, ['/usr/bin/python3','-I','-S','-c',identity_probe], model_profile=True))
+        check('MODEL_IDENTITY_DEVICE_PASS' in out, 'model identity, NSS, runtime, private devices, and no-terminal boundary')
+
+        native_readonly = """import pathlib,subprocess
+inner="import pathlib,errno; s=pathlib.Path('/proc/self/status').read_text();\\nfor k in ['CapEff','CapPrm','CapBnd']: assert k+':\\\\t0000000000000000' in s,(k,s)\\nassert 'NoNewPrivs:\\\\t1' in s\\np=pathlib.Path('/work/native-readonly-denied');\\ntry:p.write_text('bad')\\nexcept OSError as e:assert e.errno in (errno.EACCES,errno.EPERM,errno.EROFS)\\nelse:raise AssertionError('write allowed')"
+result=subprocess.run(['/opt/codex/codex','--no-daemon','-c','sandbox_mode=\"read-only\"','-c','features.apps=false','sandbox','--','/usr/bin/python3','-I','-S','-c',inner],capture_output=True,text=True,timeout=15)
+assert result.returncode==0,(result.returncode,result.stdout[-1000:],result.stderr[-1000:])
+assert not pathlib.Path('/work/native-readonly-denied').exists()
+print('NATIVE_READONLY_PASS')
+"""
+        out, _ = finish(start(profile, ['/usr/bin/python3','-I','-S','-c',native_readonly], model_profile=True))
+        check('NATIVE_READONLY_PASS' in out, 'native read-only sandbox denies workspace writes in model profile')
+
+        native_workspace = """import pathlib,subprocess
+inner='''import pathlib,errno,os,fcntl
+s=pathlib.Path('/proc/self/status').read_text()
+for k in ['CapEff','CapPrm','CapBnd']:assert k+':\\t0000000000000000' in s,(k,s)
+assert 'NoNewPrivs:\\t1' in s
+pathlib.Path('/work/native-workspace-allowed').write_text('allowed')
+for target in ['/opt/watcher/native-outside-denied','/home/watcher/.codex/native-auth-denied']:
+ p=pathlib.Path(target)
+ try:p.write_text('bad')
+ except OSError as e:assert e.errno in (errno.EACCES,errno.EPERM,errno.EROFS),e
+ else:raise AssertionError(('outside write allowed',target))
+unexpected=[]
+for name in os.listdir('/proc/self/fd'):
+ fd=int(name)
+ if fd<=2:continue
+ try:target=os.readlink('/proc/self/fd/'+name)
+ except FileNotFoundError:continue
+ unexpected.append((fd,target))
+assert not unexpected,unexpected
+print('NATIVE_WORKSPACE_INNER_PASS')
+'''
+result=subprocess.run(['/opt/codex/codex','--no-daemon','-c','sandbox_mode=\"workspace-write\"','-c','features.apps=false','sandbox','--','/usr/bin/python3','-I','-S','-c',inner],capture_output=True,text=True,timeout=15)
+assert result.returncode==0,(result.returncode,result.stdout[-1000:],result.stderr[-1000:])
+assert 'NATIVE_WORKSPACE_INNER_PASS' in result.stdout
+print('NATIVE_WORKSPACE_PASS')
+"""
+        auth_before = (profile / 'home/.codex/native-state-canary').read_text()
+        out, _ = finish(start(profile, ['/usr/bin/python3','-I','-S','-c',native_workspace],
+                              network=True, model_profile=True))
+        check('NATIVE_WORKSPACE_PASS' in out, 'native workspace sandbox permits only workspace and inherits no setup descriptors')
+        check((profile/'model-work/native-workspace-allowed').read_text()=='allowed', 'native workspace write persists in model root')
+        check((profile/'home/.codex/native-state-canary').read_text()==auth_before, 'native workspace cannot mutate mounted authentication state')
+
         # Missing or symlinked roots fail before bubblewrap or the ask starts.
         (profile / "model-state").rename(profile / "model-state-retained")
         ask_model = ["/usr/bin/python3", "-I", "-S", "-c", "open('/work/unexpected','w').write('ran')"]
@@ -288,6 +457,27 @@ print('MODEL_PROFILE_PASS')
         check(not (profile / "model-work/unexpected").exists(), "symlinked native auth directory refuses model launch")
         (profile / "home/.codex").unlink()
         (profile / "home/codex-retained").rename(profile / "home/.codex")
+
+        identity_marker = profile / 'model-work/identity-unexpected'
+        identity_ask = ['/usr/bin/python3','-I','-S','-c',
+                        "open('/work/identity-unexpected','w').write('ran')"]
+        passwd = profile / 'model-etc/passwd'
+        expected_passwd = passwd.read_text()
+        passwd.write_text(expected_passwd + 'unexpected:x:1:1:x:/tmp:/bin/false\n')
+        finish(start(profile, identity_ask, model_profile=True), expected=78)
+        check(not identity_marker.exists(), 'modified model NSS projection refuses command startup')
+        passwd.unlink();passwd.symlink_to(profile/'model-etc/group')
+        finish(start(profile, identity_ask, model_profile=True), expected=78)
+        check(not identity_marker.exists(), 'symlinked model NSS projection refuses command startup')
+        passwd.unlink();passwd.write_text(expected_passwd)
+        runner = load_launcher();runner.PROFILE = profile
+        with patch.object(runner.os, 'isatty', side_effect=lambda fd: fd == 1):
+            try:
+                runner.command(False, -1, -1, identity_ask, model_profile=True)
+            except RuntimeError as exc:
+                check('piped stdio' in str(exc), 'model profile refuses an inherited terminal before launch')
+            else:
+                raise AssertionError('model profile accepted a terminal')
 
         # A partial standalone package spent a real model turn before discovering
         # its missing shell host. These negative paths must never start the ask.
@@ -347,6 +537,10 @@ print('NETWORK_PASS')
         out, _ = finish(start(profile, ["/usr/bin/python3", "-I", "-S", "-c", network], network=True))
         check("NETWORK_PASS" in out, "public HTTPS works; private/reserved/gateway/port80 blocked; capabilities zero")
 
+        out, _ = finish(start(profile, ["/usr/bin/python3", "-I", "-S", "-c", network],
+                              network=True, model_profile=True))
+        check("NETWORK_PASS" in out, "model-only pinned transport preserves HTTPS boundary and zero worker capabilities")
+
         # A previously writable HOME must not inject Python startup before GO.
         site = profile / f"home/.local/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
         site.mkdir(parents=True)
@@ -357,6 +551,13 @@ print('NETWORK_PASS')
         check(not (profile / "state/asked").exists(), "failed network setup never executes requested command")
         check(not (profile / "state/startup-injected").exists(), "failed setup ignores malicious Python user startup")
 
+        model_ask = ["/usr/bin/python3", "-I", "-S", "-c",
+                     "open('/work/model-network-unexpected','w').write('ran')"]
+        finish(start(profile, model_ask, network=True, fault="policy", model_profile=True), expected=78)
+        check(not (profile / "model-work/model-network-unexpected").exists(), "model policy failure withholds G")
+        finish(start(profile, model_ask, network=True, fault="helper-ready", model_profile=True), expected=78)
+        check(not (profile / "model-work/model-network-unexpected").exists(), "model helper readiness failure withholds G")
+
         p = start(profile, ask, network=True, fault="cancel")
         check(wait_for(lambda: (profile / "state/startup").exists()), "reached controlled startup cancellation point")
         owned = descendants(p.pid)
@@ -364,6 +565,14 @@ print('NETWORK_PASS')
         finish(p, expected=143)
         check(not (profile / "state/asked").exists(), "startup cancellation never executes command")
         check(wait_for(lambda: all(not live(pid) for pid in owned)), "startup cancellation leaves no live owned descendants")
+
+        p = start(profile, model_ask, network=True, fault="cancel", model_profile=True)
+        check(wait_for(lambda: (profile / "model-state/startup").exists()), "model lane reached controlled startup cancellation point")
+        owned = descendants(p.pid)
+        p.send_signal(signal.SIGTERM)
+        finish(p, expected=143)
+        check(not (profile / "model-work/model-network-unexpected").exists(), "model startup cancellation withholds G")
+        check(wait_for(lambda: all(not live(pid) for pid in owned)), "model startup cancellation joins pinned transport descendants")
 
         sleeper = """import os,pathlib,signal,time
 child=os.fork()
@@ -381,10 +590,31 @@ else:
         check(wait_for(lambda: all(not live(pid) for pid in owned)), "parent SIGKILL terminates sandbox, setsid child, and slirp")
         p.communicate(timeout=10)
 
-        p = start(profile, ["/usr/bin/python3", "-I", "-S", "-c", "import time; time.sleep(20)"], seconds=1)
+        p = start(profile, ["/usr/bin/python3", "-I", "-S", "-c", sleeper],
+                  network=True, model_profile=True, seconds=120)
+        check(wait_for(lambda: (profile / "model-state/running").exists()), "started model transport and setsid TERM-ignoring child")
         owned = descendants(p.pid)
+        check(len(owned) >= 4, "tracked model sandbox, helper, and descendants before abrupt owner death")
+        p.kill()
+        p.wait(timeout=10)
+        check(wait_for(lambda: all(not live(pid) for pid in owned)), "model owner SIGKILL terminates sandbox, setsid child, helper, and pinned namespace users")
+        p.communicate(timeout=10)
+
+        deadline = "import pathlib,time;pathlib.Path('/state/deadline-ready').write_text('ready');time.sleep(20)"
+        p = start(profile, ["/usr/bin/python3", "-I", "-S", "-c", deadline], seconds=1)
+        check(wait_for(lambda: (profile/'state/deadline-ready').exists()), 'ordinary deadline command reached controlled execution marker')
+        owned = descendants(p.pid)
+        check(len(owned) >= 2, 'ordinary deadline tracks actual sandbox descendants')
         finish(p, expected=124)
         check(wait_for(lambda: all(not live(pid) for pid in owned)), "finite deadline joins and cleans children")
+
+        p = start(profile, ["/usr/bin/python3", "-I", "-S", "-c", deadline],
+                  network=True, model_profile=True, seconds=1)
+        check(wait_for(lambda: (profile/'model-state/deadline-ready').exists()), 'model deadline command reached controlled execution marker')
+        owned = descendants(p.pid)
+        check(len(owned) >= 3, 'model deadline tracks actual sandbox and helper descendants')
+        finish(p, expected=124)
+        check(wait_for(lambda: all(not live(pid) for pid in owned)), "model transport finite deadline joins all descendants")
 
         held = profile / "state/guard-held"
         p = start(profile, ["/usr/bin/python3", "-I", "-S", "-c",

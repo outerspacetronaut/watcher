@@ -32,9 +32,14 @@ model home, so native Codex can use and refresh the user's completed ChatGPT
 sign-in without copying authentication. Operator GitHub configuration, Git
 configuration, home, work, state, and temporary files are not mounted. Missing
 model roots or a symlinked native auth directory fail before launch. The model
-profile has no GitHub credential; real board/PR work still needs a separately
-qualified restricted route. The ordinary profile is for trusted operator
-commands and must never launch a model while it holds administrator GitHub auth.
+profile projects the invoking nonroot numeric identity through fixed, no-follow
+`model-etc/passwd` and `group` files and refuses changed identity files or
+inherited terminal descriptors. Its private device namespace supplies the
+ordinary device API native Codex needs without exposing host hardware devices.
+The model profile has no GitHub credential; real board/PR work still needs a
+separately qualified restricted route. The ordinary profile is for trusted
+operator commands and must never launch a model while it holds administrator
+GitHub auth.
 Inside a reviewed immutable fixture release, select `WATCHER_CODEX` as
 `/opt/watcher/deploy/w530-pilot/codex-native` to retain the native `--no-daemon`
 selection. The outer trusted launcher owns admission descriptors and joins the
@@ -43,8 +48,11 @@ native process; the CLI itself is not the admission owner.
 The sandbox sees `/usr`, public CA certificates, the tools, native executable,
 and release read-only. It receives a fresh environment, PID/mount/user/IPC/UTS/
 network/cgroup namespaces, minimal device nodes, and a private runtime directory.
-UID 0 maps only to the unprivileged invoking user; effective, permitted, and
-bounding capabilities are empty and `NoNewPrivs` is enabled. The host home,
+The ordinary operator profile maps namespace UID 0 only to the unprivileged
+invoking user. The model payload instead keeps that user's actual nonzero numeric
+UID/GID; only its trusted network setup enters the pinned private owner user
+namespace as namespace root. Effective, permitted, and bounding payload
+capabilities are empty and `NoNewPrivs` is enabled. The host home,
 service-manager socket, audio, display sockets, and hardware devices are absent.
 
 The network is a separate slirp namespace. A trusted parent installs nft rules
@@ -52,10 +60,18 @@ inside that namespace before allowing the requested command to execute. The
 rules permit sandbox loopback, slirp DNS, and public IPv4 TCP port 443. They
 reject private, link-local, reserved, and IPv6 destinations; other outbound
 traffic is dropped. This is not a hostname allowlist. There is no host-port
-forwarding or host firewall change. The slirp helper receives a parent-held
-exit pipe and is joined on ordinary exit. A fixed isolated Python bootstrap
-requires an explicit authorization byte; setup failure or EOF cannot launch the
-requested command. Do not replace this with bubblewrap's EOF-releasing block FD.
+forwarding or host firewall change. For the model profile the parent pins the
+owned process, private network, private user namespace, and the network
+namespace's real owner with typed kernel descriptors. It rejects host/shared
+namespaces, the wrong owner UID, changed process identity, unbounded ancestry,
+or a target outside its owned descendant chain. The nft policy and slirp path
+then use those pinned handles rather than reopening a child-supplied PID path.
+Helper readiness also requires seccomp filtering, no-new-privileges, and no
+unexpected capabilities before the authorization byte is released. The slirp
+helper receives a parent-held exit pipe and is joined on ordinary exit. A fixed
+isolated Python bootstrap requires an explicit authorization byte; setup failure
+or EOF cannot launch the requested command. Do not replace this with
+bubblewrap's EOF-releasing block FD.
 
 ## Foreground admission and limits
 
@@ -92,6 +108,15 @@ These canaries contain no real credentials.
 Package regression checks also prove no command starts with any missing,
 symlinked, or nonexecutable native member. Both actual companion executables load
 inside the model profile with `--help`; that check does not generate a model turn.
+The bounded profile suite also runs native Codex's read-only and workspace-write
+sandboxes against synthetic roots, checks that authentication and release mounts
+remain immutable, and inventories every surviving setup descriptor. It exercises
+the pinned network path over real public HTTPS plus four IPv4 denials covering
+private, reserved, gateway, and non-HTTPS destinations. The nft policy's IPv6
+drop is source-inspected here, not claimed as a live IPv6 probe. Identity-file
+tampering, inherited terminals, policy/readiness failures, cancellation, parent
+death, and finite deadlines must all fail closed and leave no owned child or
+helper running.
 
 ## Authentication and remaining gates
 

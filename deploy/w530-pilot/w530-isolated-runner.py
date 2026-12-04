@@ -6,12 +6,14 @@ descriptors while joining bubblewrap and its optional slirp network helper.
 The profile is private operator state; it does not grant arbitrary host mounts.
 """
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
 import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -49,6 +51,27 @@ def checked_executable(path):
     return path
 
 
+def model_identity():
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0 or gid == 0:
+        raise RuntimeError("model profile requires a nonroot operator")
+    if any(os.isatty(fd) for fd in (0, 1, 2)):
+        raise RuntimeError("model profile requires piped stdio without a terminal")
+    etc = checked_dir(PROFILE / "model-etc")
+    expected = {"passwd": f"watcher:x:{uid}:{gid}:Watcher:/home/watcher:/bin/bash\n",
+                "group": f"watcher:x:{gid}:\n"}
+    for name, content in expected.items():
+        fd = os.open(etc / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            value = os.fstat(fd)
+            if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+                    or os.read(fd, 257) != content.encode()):
+                raise RuntimeError("model identity projection is not the fixed operator identity")
+        finally:
+            os.close(fd)
+    return uid, gid, etc
+
+
 def command(network, info_fd, block_fd, argv, model_profile=False):
     for name in ("home", "work", "state", "tmp", "etc"):
         checked_dir(PROFILE / name)
@@ -65,18 +88,24 @@ def command(network, info_fd, block_fd, argv, model_profile=False):
     roots = {name: checked_dir(PROFILE / (prefix + name))
              for name in ("home", "work", "state", "tmp")}
     auth = checked_dir(PROFILE / "home/.codex") if model_profile else None
-    out = ["/usr/bin/bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent",
+    uid, gid, etc = model_identity() if model_profile else (0, 0, PROFILE / "etc")
+    runtime = f"/run/user/{uid if model_profile else 1000}"
+    devices = (["--dev", "/dev"] if model_profile else
+               ["--dir", "/dev", "--dev-bind", "/dev/null", "/dev/null",
+                "--dev-bind", "/dev/zero", "/dev/zero",
+                "--dev-bind", "/dev/random", "/dev/random",
+                "--dev-bind", "/dev/urandom", "/dev/urandom"])
+    devices += ["--tmpfs", "/dev/shm"]
+    if not model_profile:
+        devices += ["--symlink", "/proc/self/fd", "/dev/fd"]
+    out = ["/usr/bin/bwrap", "--unshare-all", "--uid", str(uid), "--gid", str(gid), "--die-with-parent",
            "--new-session", "--cap-drop", "ALL", "--clearenv",
            "--hostname", "watcher-w530", "--ro-bind", "/usr", "/usr",
            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
            "--symlink", "usr/lib64", "/lib64", "--proc", "/proc",
-           "--dir", "/dev", "--dev-bind", "/dev/null", "/dev/null",
-           "--dev-bind", "/dev/zero", "/dev/zero",
-           "--dev-bind", "/dev/random", "/dev/random",
-           "--dev-bind", "/dev/urandom", "/dev/urandom",
-           "--tmpfs", "/dev/shm", "--symlink", "/proc/self/fd", "/dev/fd",
+           *devices,
            "--tmpfs", "/run", "--dir", "/run/user",
-           "--dir", "/run/user/1000", "--ro-bind", str(PROFILE / "etc"), "/etc",
+           "--dir", runtime, "--ro-bind", str(etc), "/etc",
            "--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs",
            "--ro-bind", str(TOOLS / "usr"), "/opt/tools",
            "--ro-bind", str(RELEASE), "/opt/watcher",
@@ -88,7 +117,7 @@ def command(network, info_fd, block_fd, argv, model_profile=False):
            "--setenv", "HOME", "/home/watcher",
            "--setenv", "PATH", "/opt/tools/bin:/opt/codex:/usr/bin:/bin",
            "--setenv", "LANG", "C.UTF-8",
-           "--setenv", "XDG_RUNTIME_DIR", "/run/user/1000",
+           "--setenv", "XDG_RUNTIME_DIR", runtime,
            "--setenv", "XDG_CONFIG_HOME", "/home/watcher/.config",
            "--setenv", "GH_CONFIG_DIR", "/home/watcher/.config/gh",
            "--setenv", "CODEX_HOME", "/home/watcher/.codex",
@@ -169,7 +198,157 @@ def read_json_object(fd, deadline, interrupted, max_bytes=65536):
     raise RuntimeError("sandbox network startup timed out")
 
 
-def network_policy(pid, interrupted):
+def namespace_key(fd):
+    value = os.fstat(fd)
+    return value.st_dev, value.st_ino
+
+
+def process_key(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return fields[19], int(fields[1])
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+class ModelNetwork:
+    """Pin a gated owned child's private network and its real userns owner.
+
+    --dev creates another user namespace. Its final PID path is not a stable
+    handle to the earlier network owner. Keep typed kernel handles through
+    joined cleanup; never pass baseline or admission descriptors to the ask.
+    """
+    def __init__(self, pid, interrupted):
+        self.fds = []
+        self.pid, self.interrupted = pid, interrupted
+        try:
+            self.pidfd = self.keep(os.pidfd_open(pid))
+            self.started, _ = process_key(pid)
+            parent = pid
+            for _ in range(32):
+                if parent == os.getpid():
+                    break
+                _, parent = process_key(parent)
+                require(parent > 0, "network target is not an owned descendant")
+            else:
+                raise RuntimeError("network target ancestry exceeds bound")
+            self.host_user = self.open("/proc/self/ns/user")
+            self.host_net = self.open("/proc/self/ns/net")
+            self.user = self.open(f"/proc/{pid}/ns/user")
+            self.net = self.open(f"/proc/{pid}/ns/net")
+            self.owner = self.keep(fcntl.ioctl(self.net, 0xb701))  # NS_GET_USERNS
+            for fd in (self.host_user, self.user, self.owner):
+                require(fcntl.ioctl(fd, 0xb703) == 0x10000000, "expected user namespace")
+            for fd in (self.host_net, self.net):
+                require(fcntl.ioctl(fd, 0xb703) == 0x40000000, "expected network namespace")
+            require(namespace_key(self.user) != namespace_key(self.host_user), "shared user namespace")
+            require(namespace_key(self.net) != namespace_key(self.host_net), "shared network namespace")
+            require(namespace_key(self.owner) != namespace_key(self.host_user), "host network owner refused")
+            owner_uid = bytearray(4)
+            fcntl.ioctl(self.owner, 0xb704, owner_uid, True)  # NS_GET_OWNER_UID
+            require(struct.unpack("I", owner_uid)[0] == os.getuid(), "another user's network owner")
+            walker = os.dup(self.user)
+            try:
+                seen = set()
+                for _ in range(33):
+                    identity = namespace_key(walker)
+                    require(identity not in seen, "cyclic namespace ancestry")
+                    seen.add(identity)
+                    if identity == namespace_key(self.owner):
+                        break
+                    require(identity != namespace_key(self.host_user), "network owner is not an ancestor")
+                    ancestor = fcntl.ioctl(walker, 0xb702)  # NS_GET_PARENT
+                    try:
+                        require(fcntl.ioctl(ancestor, 0xb703) == 0x10000000, "invalid namespace ancestor")
+                    except BaseException:
+                        os.close(ancestor)
+                        raise
+                    os.close(walker)
+                    walker = ancestor
+                else:
+                    raise RuntimeError("namespace ancestry exceeds bound")
+            finally:
+                os.close(walker)
+            self.alive()
+        except BaseException:
+            self.close()
+            raise
+
+    def keep(self, fd):
+        self.fds.append(fd)
+        os.set_inheritable(fd, False)
+        return fd
+
+    def open(self, path):
+        return self.keep(os.open(path, os.O_RDONLY | os.O_CLOEXEC))
+
+    def close(self):
+        for fd in reversed(self.fds):
+            os.close(fd)
+        self.fds.clear()
+
+    def alive(self):
+        check_cancel(self.interrupted)
+        require(not select.select([self.pidfd], [], [], 0)[0], "network target exited")
+        require(process_key(self.pid)[0] == self.started, "network target identity changed")
+
+    def prefix(self, network):
+        args = ["/usr/bin/nsenter", f"--user=/proc/self/fd/{self.owner}"]
+        if network:
+            args += [f"--net=/proc/self/fd/{self.net}"]
+        return args + ["--preserve-credentials", "/usr/bin/python3", "-I", "-S", "-c"]
+
+    def attest(self, network):
+        # All values are trusted typed FD identities, never child-supplied code.
+        owner = namespace_key(self.owner)
+        net = namespace_key(self.net if network else self.host_net)
+        return ("import os,sys; key=lambda p:(os.stat(p).st_dev,os.stat(p).st_ino); "
+                f"assert key('/proc/self/ns/user')=={owner!r}; "
+                f"assert key('/proc/self/ns/net')=={net!r}; "
+                "assert os.getuid()==0 and os.getgid()==0; "
+                f"assert (os.fstat({self.owner}).st_dev,os.fstat({self.owner}).st_ino)=={owner!r}; "
+                f"assert (os.fstat({self.net}).st_dev,os.fstat({self.net}).st_ino)=={namespace_key(self.net)!r}; "
+                f"os.close({self.owner}); ")
+
+    def install_policy(self, rules):
+        self.alive()
+        code = (self.attest(True) + f"os.close({self.net}); "
+                "os.execv('/usr/sbin/nft',['/usr/sbin/nft','--file','-'])")
+        subprocess.run(self.prefix(True) + [code], pass_fds=(self.owner, self.net),
+                       input=rules, text=True, check=True, timeout=5, env={"PATH": "/usr/bin:/bin"})
+        self.alive()
+
+    def start_helper(self, env, ready, exit_fd):
+        self.alive()
+        slirp = str(TOOLS / "usr/bin/slirp4netns")
+        argv = [slirp, "--configure", "--disable-host-loopback", "--enable-sandbox", "--enable-seccomp",
+                "--netns-type=path", "--ready-fd", str(ready), "--exit-fd", str(exit_fd),
+                f"/proc/self/fd/{self.net}", "tap0"]
+        # slirp1.2.1 path mode's sandbox parent assumes UID0. Enter ONLY the
+        # pinned private owner first, retain host net for proxying, then let
+        # slirp join the private net and establish its own sandbox/seccomp.
+        code = (self.attest(False) +
+                f"[os.set_inheritable(fd,True) for fd in {[self.net, ready, exit_fd]!r}]; "
+                f"os.execv({slirp!r},{argv!r})")
+        return subprocess.Popen(self.prefix(False) + [code], env=env,
+                                pass_fds=(self.owner, self.net, ready, exit_fd), stdout=subprocess.DEVNULL)
+
+    def ready(self, helper):
+        self.alive()
+        require(helper.poll() is None, "sandbox helper exited before readiness")
+        status = dict(line.split(":", 1) for line in Path(f"/proc/{helper.pid}/status").read_text().splitlines()
+                      if ":" in line)
+        require(int(status["Seccomp"].strip()) == 2 and int(status["NoNewPrivs"].strip()) == 1,
+                "network helper sandbox/seccomp not established")
+        for name in ("CapEff", "CapPrm", "CapInh", "CapBnd"):
+            require(int(status[name].strip(), 16) & ~(1 << 10) == 0,
+                    "network helper has unexpected capabilities")
+        require(helper.poll() is None, "sandbox helper exited during readiness")
+
+
+def network_policy(pid, interrupted, model_network=None):
     # Enter only the fresh user/network namespaces, never the host network.
     for name in ("user", "net"):
         if os.readlink(f"/proc/{pid}/ns/{name}") == os.readlink(f"/proc/self/ns/{name}"):
@@ -191,10 +370,13 @@ def network_policy(pid, interrupted):
       }
     }
     """
-    subprocess.run(["/usr/bin/nsenter", "--target", str(pid), "--user", "--net", "--preserve-credentials",
-                    "/usr/sbin/nft", "--file", "-"],
-                   input=rules, text=True, check=True, timeout=5,
-                   env={"PATH": "/usr/bin:/bin"})
+    if model_network is not None:
+        model_network.install_policy(rules)
+    else:
+        subprocess.run(["/usr/bin/nsenter", "--target", str(pid), "--user", "--net", "--preserve-credentials",
+                        "/usr/sbin/nft", "--file", "-"],
+                       input=rules, text=True, check=True, timeout=5,
+                       env={"PATH": "/usr/bin:/bin"})
     check_cancel(interrupted)
 
 
@@ -212,6 +394,7 @@ def stop(child):
 
 def run(args):
     child = helper = None
+    model_network = None
     fds = []
     interrupted = [None]
 
@@ -240,18 +423,26 @@ def run(args):
             exit_r, exit_w = os.pipe()
             fds += [exit_r, exit_w]
             env = {"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": str(TOOLS / "usr/lib/x86_64-linux-gnu")}
-            network_policy(pid, interrupted)
+            if args.model_profile:
+                model_network = ModelNetwork(pid, interrupted)
+            network_policy(pid, interrupted, model_network)
             check_cancel(interrupted)
-            helper = subprocess.Popen(
-                [str(TOOLS / "usr/bin/slirp4netns"), "--configure",
-                 "--disable-host-loopback", "--enable-sandbox", "--enable-seccomp",
-                 "--userns-path", f"/proc/{pid}/ns/user",
-                 "--ready-fd", str(ready_w), "--exit-fd", str(exit_r), str(pid), "tap0"],
-                env=env, pass_fds=(ready_w, exit_r), stdout=subprocess.DEVNULL)
+            if model_network is not None:
+                helper = model_network.start_helper(env, ready_w, exit_r)
+            else:
+                helper = subprocess.Popen(
+                    [str(TOOLS / "usr/bin/slirp4netns"), "--configure",
+                     "--disable-host-loopback", "--enable-sandbox", "--enable-seccomp",
+                     "--userns-path", f"/proc/{pid}/ns/user",
+                     "--ready-fd", str(ready_w), "--exit-fd", str(exit_r), str(pid), "tap0"],
+                    env=env, pass_fds=(ready_w, exit_r), stdout=subprocess.DEVNULL)
             os.close(ready_w); fds.remove(ready_w)
             os.close(exit_r); fds.remove(exit_r)
             if read_ready(ready_r, deadline, interrupted) != b"1" or helper.poll() is not None:
                 raise RuntimeError("sandbox network helper did not become ready")
+            check_cancel(interrupted)
+            if model_network is not None:
+                model_network.ready(helper)
             check_cancel(interrupted)
             os.write(block_w, b"G")
         started = time.monotonic()
@@ -272,6 +463,8 @@ def run(args):
             signal.signal(sig, signal.SIG_IGN)
         stop(child)
         stop(helper)
+        if model_network is not None:
+            model_network.close()
         for fd in fds:
             os.close(fd)
 
