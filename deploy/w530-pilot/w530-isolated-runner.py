@@ -438,12 +438,14 @@ def create_operator(args):
         args.operator_sha, gh_config=PROFILE / "home/.config/gh",
         board_owner=args.board_owner, board_number=args.board_number,
         expected_login=args.operator_login,
+        draft_pilot=getattr(args, "operator_draft_pilot", False),
         gh_path=str(TOOLS / "usr/bin/gh"), timeout=min(120, args.seconds))
     authority = executor.verify_authority()
     retain_authority_receipt(
         receipt_root, run_id, authority, repository=args.operator_repo,
         card=args.operator_card, expected_sha=args.operator_sha,
-        branch=executor.branch)
+        branch=executor.branch,
+        draft_pilot=getattr(args, "operator_draft_pilot", False))
     path = model_state / name
     path.mkdir(mode=0o700)
     path.chmod(0o700)
@@ -567,6 +569,8 @@ def main():
     p.add_argument("--operator-sha")
     p.add_argument("--operator-checkout")
     p.add_argument("--operator-login")
+    p.add_argument("--operator-draft-pilot", action="store_true",
+                   help="pin this fork's PRs to draft and feat/codex-backend")
     p.add_argument("--board-owner")
     p.add_argument("--board-number", type=int)
     p.add_argument("--seconds", type=int, default=120)

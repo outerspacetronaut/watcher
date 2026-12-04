@@ -126,13 +126,17 @@ def _checks_options(args):
 
 class OperatorPolicy:
     """Validate standard gh/board/git argv; output is still untrusted data."""
-    def __init__(self, repo, card, expected_sha):
+    def __init__(self, repo, card, expected_sha, *, draft_pilot=False):
         if type(repo) is not str or not REPO.fullmatch(repo):
             raise OperatorError("invalid repository scope")
         if type(card) is not int or card < 1:
             raise OperatorError("invalid card scope")
         if type(expected_sha) is not str or not SHA.fullmatch(expected_sha):
             raise OperatorError("invalid commit scope")
+        if type(draft_pilot) is not bool or (draft_pilot and repo != "outerspacetronaut/watcher"):
+            raise OperatorError("invalid draft pilot scope")
+        self.draft_pilot = draft_pilot
+        self.pr_base = "feat/codex-backend" if draft_pilot else "main"
         self.repo = repo
         self.card = card
         self.branch = "card-" + str(card)
@@ -229,10 +233,23 @@ class OperatorPolicy:
             clean, expression = _separate_jq(tail)
             return ("gh-filtered", expression, "pr", "list", "-R", self.repo, *clean)
         if op == "create":
+            # Only the trusted launcher selects pilot mode. Never let model argv
+            # choose another base, omit draft, or supply a second boolean flag.
+            if self.draft_pilot:
+                if tail.count("--draft") != 1:
+                    raise OperatorError("pilot PR must be draft")
+                tail = list(tail)
+                index = tail.index("--draft")
+                # A flag-looking title/body value is data, not a draft switch.
+                if index % 2:
+                    raise OperatorError("invalid draft flag position")
+                tail.pop(index)
             opts = _pairs(tail, {"--head", "--base", "--title", "--body"})
-            if opts.get("--head") != self.branch or opts.get("--base") != "main":
+            if opts.get("--head") != self.branch or opts.get("--base") != self.pr_base:
                 raise OperatorError("pr create outside branch scope")
             _text(opts.get("--title"), 256); _text(opts.get("--body"), MAX_BODY, True)
+            if self.draft_pilot:
+                tail = [*tail, "--draft"]
             return ("gh-pr-create-bound", self.branch, self.expected_sha, *tail)
         if not tail:
             raise OperatorError("missing pull request number")

@@ -64,6 +64,16 @@ native process; the CLI itself is not the admission owner.
 
 ## Opt-in operator bridge
 
+The trusted launcher can add `--operator-draft-pilot` for the nonproduction
+`outerspacetronaut/watcher` pilot. This pins PR creation to
+`feat/codex-backend` and requires a standalone `--draft` flag. The model cannot
+select another base or remove draft mode. Existing PR reads and mutations require
+the expected head, that base, and `isDraft=true`; successful creation is read back
+before reporting success. A failed readback retains an uncertain remote outcome
+and must be reconciled before any retry. The authority receipt records the pilot
+base and draft-only scope. Without this opt-in, the existing main-only policy is
+unchanged. Neither mode allows merge or marking a PR ready for review.
+
 `--operator-bridge` adds a bounded mailbox between the credential-free model
 profile and a fixed trusted parent. It is off by default and does not install,
 enable, or restart a service. The launch must also supply the exact repository,

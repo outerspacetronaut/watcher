@@ -128,10 +128,11 @@ def _write(fd, name, content):
 
 
 def retain_authority_receipt(root, run_id, authority, *, repository, card,
-                             expected_sha, branch):
+                             expected_sha, branch, draft_pilot=False):
     """Atomically retain the exact admitted authority outside model mounts."""
     if type(run_id) is not str or not IDENTITY.fullmatch(run_id):
         raise RuntimeError_("invalid authority receipt identity")
+    policy = OperatorPolicy(repository, card, expected_sha, draft_pilot=draft_pilot)
     required = {"login", "repository_permission", "repository_role",
                 "board_owner", "board_number", "board_node_id",
                 "board_viewer_can_update"}
@@ -179,6 +180,8 @@ def retain_authority_receipt(root, run_id, authority, *, repository, card,
             "board_node_id": authority["board_node_id"],
             "board_viewer_can_update": authority["board_viewer_can_update"],
         }
+        if draft_pilot:
+            payload.update(pr_base=policy.pr_base, draft_only=True)
         raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) +
                "\n").encode()
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
@@ -387,14 +390,15 @@ class OperatorExecutor:
                  gh_path="/usr/bin/gh", git_path="/usr/bin/git", jq_path="/usr/bin/jq",
                  python_path="/usr/bin/python3", bwrap_path="/usr/bin/bwrap",
                  timeout=120, capture=None,
-                 owner_alive=None):
+                 owner_alive=None, draft_pilot=False):
         self.checkout = Path(os.path.abspath(checkout))
         self.watcher_home = Path(os.path.abspath(watcher_home))
         self.gh_config = Path(os.path.abspath(gh_config))
         self.home = self.gh_config.parent.parent
         self.repo, self.card = repo, card
         self.expected_sha = expected_sha
-        self.policy = OperatorPolicy(repo, card, expected_sha)
+        self.draft_pilot = draft_pilot
+        self.policy = OperatorPolicy(repo, card, expected_sha, draft_pilot=draft_pilot)
         self.branch = self.policy.branch
         self.board_owner = _plain(board_owner, "board owner")
         self.board_number = str(_positive(board_number, "board number"))
@@ -652,11 +656,17 @@ class OperatorExecutor:
             raise RuntimeError_("remote branch differs from exact operator head")
 
     def _pr(self, number, branch, sha):
+        fields = "headRefName,headRefOid"
+        if self.draft_pilot:
+            fields += ",baseRefName,isDraft"
         value = self._json(["pr", "view", number, "--repo", self.repo,
-                            "--json", "headRefName,headRefOid"])
+                            "--json", fields])
         if (type(value) is not dict or value.get("headRefName") != branch or
                 value.get("headRefOid") != sha):
             raise RuntimeError_("pull request differs from exact operator head")
+        if self.draft_pilot and (value.get("baseRefName") != self.policy.pr_base or
+                                 value.get("isDraft") is not True):
+            raise RuntimeError_("pull request differs from draft pilot scope")
 
     def _run_head(self, number, sha):
         value = self._json(["run", "view", number, "--repo", self.repo,
@@ -701,7 +711,8 @@ class OperatorExecutor:
             values = tuple(values)
             if values[0] == 0:
                 self.expected_sha = head
-                self.policy = OperatorPolicy(self.repo, self.card, head)
+                self.policy = OperatorPolicy(self.repo, self.card, head,
+                                             draft_pilot=self.draft_pilot)
         elif kind == "gh":
             values = self._gh(list(plan[1:]))
         elif kind == "gh-filtered":
@@ -713,6 +724,9 @@ class OperatorExecutor:
             branch, sha, tail = plan[1], plan[2], list(plan[3:])
             self._remote_branch(branch, sha)
             values = self._gh(["pr", "create", "--repo", self.repo, *tail])
+            if self.draft_pilot and values[0] == 0:
+                # A mismatched readback is uncertain; never replay creation.
+                self._pr(branch, branch, sha)
         elif kind in ("gh-pr-bound", "gh-pr-filtered-bound"):
             if kind == "gh-pr-bound":
                 op, number, branch, sha, tail = plan[1], plan[2], plan[3], plan[4], list(plan[5:])

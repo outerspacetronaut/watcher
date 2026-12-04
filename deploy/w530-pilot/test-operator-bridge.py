@@ -88,6 +88,24 @@ class PolicyTests(unittest.TestCase):
         self.refused(["gh", "pr", "create", "--head", "card-7", "--base", "release",
                       "--title", "x", "--body", "x"])
 
+    def test_pilot_requires_draft_and_exact_integration_base(self):
+        self.policy = OperatorPolicy("outerspacetronaut/watcher", 7, SHA, draft_pilot=True)
+        args = ["gh", "pr", "create", "--head", "card-7", "--base",
+                "feat/codex-backend", "--title", "pilot", "--body", "Refs #7"]
+        self.assertEqual(self.plan(args + ["--draft"])[-1], "--draft")
+        for bad in (args, args + ["--draft=false"], args + ["--draft", "--draft"],
+                    [x if x != "feat/codex-backend" else "main" for x in args] + ["--draft"],
+                    [x if x != "card-7" else "card-8" for x in args] + ["--draft"],
+                    args + ["--draft", "--repo", "other/repo"],
+                    args + ["--draft", "--web"]):
+            with self.subTest(argv=bad):
+                self.refused(bad)
+
+    def test_pilot_cannot_be_selected_for_another_repository(self):
+        for repo, mode in (("other/repo", True), ("outerspacetronaut/watcher", "yes")):
+            with self.assertRaises(OperatorError):
+                OperatorPolicy(repo, 7, SHA, draft_pilot=mode)
+
     def test_existing_pr_actions_require_parent_head_binding(self):
         for argv in (["gh", "pr", "edit", "12", "--body", "updated"],
                      ["gh", "pr", "comment", "12", "--body", "receipt"]):

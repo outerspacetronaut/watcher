@@ -145,7 +145,7 @@ class MailboxTests(unittest.TestCase):
 
 
 class ExecutorTests(unittest.TestCase):
-    def make(self, root, capture=None, expected=SHA):
+    def make(self, root, capture=None, expected=SHA, draft_pilot=False):
         root = Path(root)
         checkout = root / "checkout"
         release = root / "release"
@@ -158,7 +158,8 @@ class ExecutorTests(unittest.TestCase):
                                 board_number=3, expected_login="restricted-worker",
                                 gh_path="/fixed/gh",
                                 git_path="/fixed/git", jq_path="/usr/bin/jq",
-                                python_path="/fixed/python", capture=capture)
+                                python_path="/fixed/python", capture=capture,
+                                draft_pilot=draft_pilot)
 
     def request(self, argv, ident=REQ):
         return decode_request(wire(argv, ident), RUN)
@@ -386,6 +387,65 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
         self.assertIn("git/ref/heads/card-7", " ".join(calls[0]))
         self.assertEqual(len(calls), 2)
+
+    def test_pilot_create_reads_back_draft_base_and_exact_head(self):
+        calls = []
+        def capture(command, **kw):
+            calls.append(command)
+            if "api" in command:
+                return 0, json.dumps({"object": {"sha": SHA}}).encode(), b""
+            if "view" in command:
+                return 0, json.dumps({"headRefName": "card-7", "headRefOid": SHA,
+                                      "baseRefName": "feat/codex-backend", "isDraft": True}).encode(), b""
+            return 0, b"https://example/pr/12\n", b""
+        with tempfile.TemporaryDirectory() as root:
+            result = self.make(root, capture, draft_pilot=True).execute(self.request([
+                "gh", "pr", "create", "--head", "card-7", "--base", "feat/codex-backend",
+                "--draft", "--title", "pilot", "--body", "Refs #7"]))
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("--draft", calls[1])
+        self.assertIn("--base=feat/codex-backend", calls[1])
+        self.assertIn("headRefName,headRefOid,baseRefName,isDraft", " ".join(calls[2]))
+
+    def test_pilot_existing_pr_scope_mismatch_never_mutates(self):
+        good = dict(headRefName="card-7", headRefOid=SHA,
+                    baseRefName="feat/codex-backend", isDraft=True)
+        for delta in (dict(baseRefName="main"), dict(isDraft=False), dict(isDraft=1),
+                      dict(headRefName="card-8"), dict(headRefOid="d" * 40)):
+            calls = []
+            def capture(command, **kw):
+                calls.append(command)
+                return 0, json.dumps(dict(good, **delta)).encode(), b""
+            with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(RuntimeError_, "differs"):
+                self.make(root, capture, draft_pilot=True).execute(self.request(
+                    ["gh", "pr", "comment", "12", "--body", "receipt"]))
+            self.assertEqual(len(calls), 1)
+
+    def test_pilot_create_uncertain_readback_never_replays(self):
+        calls = []
+        def capture(command, **kw):
+            calls.append(command)
+            if "api" in command:
+                return 0, json.dumps({"object": {"sha": SHA}}).encode(), b""
+            if "view" in command:
+                return 0, json.dumps(dict(headRefName="card-7", headRefOid=SHA,
+                                          baseRefName="main", isDraft=False)).encode(), b""
+            return 0, b"https://example/pr/12\n", b""
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(RuntimeError_, "differs"):
+            self.make(root, capture, draft_pilot=True).execute(self.request([
+                "gh", "pr", "create", "--head", "card-7", "--base", "feat/codex-backend",
+                "--draft", "--title", "pilot", "--body", "Refs #7"]))
+        self.assertEqual(sum("create" in c for c in calls), 1)
+
+    def test_pilot_scope_survives_push_head_advance(self):
+        with tempfile.TemporaryDirectory() as root:
+            executor = self.make(root, lambda *a, **k: (0, b"", b""), draft_pilot=True)
+            executor._candidate = lambda: ("d" * 40, 0, b"pushed\n", b"")
+            executor.execute(self.request(["git", "push", "-u", "origin", "card-7"]))
+            self.assertTrue(executor.policy.draft_pilot)
+            self.assertEqual(executor.policy.pr_base, "feat/codex-backend")
+            self.assertEqual(executor.policy.expected_sha, "d" * 40)
 
     def test_board_uses_fixed_release_script_and_scoped_environment(self):
         calls = []
