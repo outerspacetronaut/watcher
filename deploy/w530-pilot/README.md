@@ -7,9 +7,11 @@ audio, scheduler, and device services keep their ownership.
 
 ## Files and mounts
 
-Copy the two Python files into the private operator staging directory beside
-`tools/`, `codex/`, `release/`, and `profile/`. They are deliberately separate from
-the immutable release used by a tick. On the qualified W530 the directory is
+Copy `w530-isolated-runner.py`, `test-w530-isolated-runner.py`,
+`operator_runtime.py`, and `operator_bridge.py` into the private operator staging
+directory beside `tools/`, `codex/`, `release/`, and `profile/`. These exact
+reviewed files are deliberately separate from the immutable release used by a
+tick. On the qualified W530 the directory is
 `/home/semeiotike/watcher-integration/w530-runner-stage-20261203`.
 
 - `tools/usr/` contains Ubuntu's unpacked GitHub CLI, slirp4netns, and libslirp
@@ -21,6 +23,9 @@ the immutable release used by a tick. On the qualified W530 the directory is
   its shell tool. The model profile refuses missing, linked, nonregular,
   differently owned, or nonexecutable package members before launching a command.
 - `release/` is a separate local clone pinned to a reviewed fork commit.
+  Its `deploy/w530-pilot` operator helpers and fixed `operator-tools` wrappers
+  must come from that same commit as the four staged Python files; mixed release
+  bytes are not qualified.
 - `profile/home`, `work`, `state`, and `tmp` are the only writable mounts.
 - `profile/etc` supplies only fixed passwd/group entries, hosts, DNS, and NSS
   configuration. It has an empty `ssl/certs` directory for the public CA mount.
@@ -30,8 +35,17 @@ Use `--model-profile` for native model execution. It requires separate private
 Only the existing private-profile `home/.codex` directory is mounted into the
 model home, so native Codex can use and refresh the user's completed ChatGPT
 sign-in without copying authentication. Operator GitHub configuration, Git
-configuration, home, work, state, and temporary files are not mounted. Missing
-model roots or a symlinked native auth directory fail before launch. The model
+configuration, home, work, state, and temporary files are not mounted.
+Before the first model-profile launch, create an owned mode-0700
+`profile/model-etc` with the same nonsecret hosts/DNS/NSS and empty
+`ssl/certs` layout as `profile/etc`. Its mode-0600 `passwd` must be exactly
+`watcher:x:<uid>:<gid>:Watcher:/home/watcher:/bin/bash\n`, and `group` must
+be exactly `watcher:x:<gid>:\n`, substituting the invoking numeric UID and
+GID. Each record has one trailing line feed and no extra record. The
+launcher validates those exact bytes with no symlink following and fails before
+network or command release when the directory or identity projection is
+missing. Other missing model roots or a symlinked native auth directory fail
+before launch. The model
 profile projects the invoking nonroot numeric identity through fixed, no-follow
 `model-etc/passwd` and `group` files and refuses changed identity files or
 inherited terminal descriptors. Its private device namespace supplies the
