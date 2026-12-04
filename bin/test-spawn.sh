@@ -625,6 +625,36 @@ else
 fi
 [ "$(cat "$STATE/attempts/31" 2>/dev/null)" = 1 ] && pass "attempts/31 = 1: still one of the two tries (a second such exit parks it)" || flunk "attempts/31" "$(cat "$STATE/attempts/31" 2>/dev/null)"
 
+# Actual sweeper comments must preserve provider semantics for unknown usage.
+echo "3b usage. Codex, missing legacy quota and invalid numeric receipts"
+for cost_case in codex-null legacy-null legacy-invalid legacy-nan legacy-negative legacy-large legacy-bool legacy-infinity; do
+  fresh_state
+  board_list $'39\tP1\tbuilder\t-\tUsage receipt fixture'
+  board_show '{"number":39,"state":"OPEN","status":"In progress","labels":["in-flight"]}'
+  CLAUDE_PROVIDER= CLAUDE_COST=null CLAUDE_SUBTYPE=error_during_execution CLAUDE_RC=1
+  case "$cost_case" in
+    codex-null) CLAUDE_PROVIDER=codex; expected_usage="Codex via ChatGPT; cost unavailable" ;;
+    legacy-null) expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-invalid) CLAUDE_COST='"invalid"'; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-nan) CLAUDE_COST=NaN; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-negative) CLAUDE_COST=-1; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-large) CLAUDE_COST="$(python3 -c 'print(10**400)')"; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-bool) CLAUDE_COST=true; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-infinity) CLAUDE_COST=Infinity; expected_usage="Agent usage unavailable; cost unavailable" ;;
+  esac
+  run --once >/dev/null 2>"$TMP/usage-$cost_case.err"; RC=$?
+  comment_line="$(grep 'gh issue comment 39' "$TESTLOG" || true)"
+  if [ "$RC" != 0 ] && printf '%s' "$comment_line" | grep -Fq "$expected_usage" \
+     && ! printf '%s' "$comment_line" | grep -Eq 'quota used|equivalent|not billed'; then
+    pass "$cost_case sweeper comment reports unavailable usage without a fabricated dollar equivalent"
+  else
+    flunk "$cost_case sweeper usage" "rc=$RC $comment_line"
+  fi
+  [ "$(cat "$STATE/attempts/39" 2>/dev/null)" = 1 ] && pass "$cost_case still counts exactly one failed execution" || flunk "$cost_case failure accounting"
+done
+unset CLAUDE_PROVIDER
+CLAUDE_COST=0.01 CLAUDE_SUBTYPE=success CLAUDE_RC=0
+
 echo "3c. …but a PR whose Closes line names ANOTHER card is not this card's → the plain died wording"
 fresh_state
 board_list $'32\tP1\tui\t-\tCard thirty-two'
@@ -2589,6 +2619,14 @@ if [ "$(grep -c 'claude -p /watch 952 ' "$TESTLOG" || true)" = 0 ]; then
   pass "successful recovery reconciliation still starts no replacement worker"
 else
   flunk "recovery retry launched production" "$(cat "$TESTLOG")"
+fi
+
+comment_line="$(grep 'gh issue comment 952' "$TESTLOG" || true)"
+if printf '%s' "$comment_line" | grep -Fq "Supervisor interruption; model usage and cost unknown" \
+   && ! printf '%s' "$comment_line" | grep -Eq 'Codex via|quota used|equivalent|not billed'; then
+  pass "recovered supervisor comment preserves unknown model outcome and unavailable cost"
+else
+  flunk "supervisor recovery usage wording" "$comment_line"
 fi
 
 managed_run --once --recover-systemd short >/dev/null 2>"$TMP/managed952-invalid.err"; RC=$?

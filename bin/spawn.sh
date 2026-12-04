@@ -1248,6 +1248,35 @@ print(eval(sys.argv[2]))
 ' "$1" "$2" 2>/dev/null || true
 }
 
+# Report only provider-appropriate usage. A missing receipt is not zero spend,
+# and a supervisor receipt cannot establish whether a model ran.
+result_usage_note() {
+  python3 - "$1" <<'PYUSAGE'
+import json, math, sys
+try:
+    with open(sys.argv[1]) as source:
+        result = json.load(source)
+    if not isinstance(result, dict):
+        result = {}
+except (OSError, ValueError):
+    result = {}
+provider = result.get("provider")
+quota = result.get("total_cost_usd")
+try:
+    valid_quota = type(quota) in (int, float) and math.isfinite(quota) and quota >= 0
+except OverflowError:
+    valid_quota = False
+if provider == "systemd-supervisor":
+    print("Supervisor interruption; model usage and cost unknown")
+elif provider == "codex":
+    print("Codex via ChatGPT; cost unavailable")
+elif provider in (None, "claude") and valid_quota:
+    print(f"Agent quota used: ~${quota} equivalent (subscription — not billed)")
+else:
+    print("Agent usage unavailable; cost unavailable")
+PYUSAGE
+}
+
 # The card's OPEN pull request, if the tick opened one: "<number> <url>", or nothing. Found
 # by the closing keyword in the body (`Closes #<n>` is what the merge acts on) rather than
 # by branch name — worktree.sh names the branch card-<n>, but a tick may rename it
@@ -1308,7 +1337,7 @@ keep_transcript() {
 
 handle_exit() {
   local n="$1" json="$2" rc="$3"
-  local subtype total_cost num_turns denials elapsed_min show has_in_flight is_closed is_in_progress attn attempts pr has_awaiting_rebuild
+  local subtype usage_note num_turns denials elapsed_min show has_in_flight is_closed is_in_progress attn attempts pr has_awaiting_rebuild
   local transcript="" transcript_note=""
   local execution_generation=""
   if [ "$MANAGED_TICKS" = 1 ]; then
@@ -1320,15 +1349,12 @@ handle_exit() {
   fi
 
   subtype="$(json_field "$json" 'd.get("subtype","unknown")')"; subtype="${subtype:-unknown}"
-  total_cost="$(json_field "$json" 'd.get("total_cost_usd","")')"
+  usage_note="$(result_usage_note "$json")"
   num_turns="$(json_field "$json" 'd.get("num_turns","")')"
   denials="$(json_field "$json" '(len(d.get("permission_denials")) if isinstance(d.get("permission_denials"),list) else d.get("permission_denials",0)) or 0')"
   elapsed_min=$(( ( $(date +%s) - ${TICK_START_EPOCH:-$(date +%s)} ) / 60 ))
 
-  # `quota`, not `cost`: the box runs on a subscription, so this number is tokens x API
-  # list price computed client-side, never a bill (docs/how-it-works.md, "The dollar
-  # figure is quota, not a bill").
-  log "tick #$n exited rc=$rc subtype=$subtype quota~\$${total_cost:-?} turns=${num_turns:-?} denials=${denials:-0}"
+  log "tick #$n exited rc=$rc subtype=$subtype usage=$usage_note turns=${num_turns:-?} denials=${denials:-0}"
 
   # Card #143: a tick that did not succeed (an empty/unparseable result counts as
   # "unknown", above) may have died with no record but its own session transcript. Keep it
@@ -1473,7 +1499,7 @@ $transcript_note
       $WATCHER_GH issue comment "$n" --body "🤖 FYI: PR #${pr%% *} is up for this card, but the run ended before merging it. I released the card; the next poll picks it up and merges once the checks are green.
 - PR: ${pr#* }
 - Exit: ${rc}/${subtype} after ${elapsed_min} min
-- Agent quota used: ~\$${total_cost:-0} equivalent (subscription — not billed)${details_block}" \
+- ${usage_note}${details_block}" \
         || log "sweeper comment failed for #$n"
       # No Discord post: nothing is broken — the work is done and the next poll merges it.
       # A second exit like this one parks the card, and the park is what alerts.
@@ -1483,7 +1509,7 @@ $transcript_note
       $WATCHER_GH issue comment "$n" --body "🤖 FYI: the run ended without finishing this card. I released it; the next poll may retry once.
 - Exit: ${rc}/${subtype} after ${elapsed_min} min
 - ${denials:-0} permission denials
-- Agent quota used: ~\$${total_cost:-0} equivalent (subscription — not billed)
+- ${usage_note}
 - Log: $(basename "$json")${details_block}" \
         || log "sweeper comment failed for #$n"
       # Discord, if configured (board.py notify is a no-op otherwise). A retry is not an
