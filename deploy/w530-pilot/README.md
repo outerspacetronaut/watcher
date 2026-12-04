@@ -135,7 +135,9 @@ its original source and profile.
 Before enabling unattended use, qualify the adapter/review/worktree lifecycle
 inside this profile, native scoped GitHub/board access, one real nonproduction
 card-to-PR flow, current commit checks and independent review, supported Diem
-delivery with exact readback, and bounded unattended failure/recovery. Keep the
-existing replay, receipt, verification, merge, and deployment gates intact.
+delivery with exact readback, and bounded unattended failure/recovery. A missing
+current-head pull-request check suite is not a green check and stops rollout.
+Keep the existing replay, receipt, verification, merge, and deployment gates
+intact.
 Rollback is to leave the profile unused and its units stopped; no global service
 or `/opt/watcher` release pointer is changed by this preparation.
