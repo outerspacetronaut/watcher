@@ -28,6 +28,14 @@ name: CI
 
 on:
   pull_request:
+  # Recovery path for a dropped pull_request event. The receipt job below binds this
+  # operator-supplied PR number to the exact dispatched branch head before accepting it.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Open PR whose head is the dispatched ref"
+        required: true
+        type: string
   push:
     branches: [main]
 
@@ -169,7 +177,7 @@ jobs:
   # PR that touches no part of the merge gate is exempt — `bin/receipt-check.sh` says so
   # itself and exits 0 on the first run, never red at all.
   review-receipt:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     # `contents: read` above is the whole workflow's default; this job also needs to read
@@ -187,9 +195,15 @@ jobs:
       # this, a change to it would never need the `🤖 usability:` receipt the script
       # otherwise supports.
       RECEIPT_SCREEN_PATHS: bin/floor.py
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
     steps:
       - uses: actions/checkout@v4
       - name: A reviewer receipt for this exact commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash bin/receipt-check.sh "${{ github.event.pull_request.number }}"
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            bash bin/receipt-check.sh "$PR_NUMBER" "$GITHUB_SHA"
+          else
+            bash bin/receipt-check.sh "$PR_NUMBER"
+          fi
