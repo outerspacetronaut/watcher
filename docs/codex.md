@@ -9,6 +9,12 @@ This is an initial integration with offline adapter coverage. A real authenticat
 card-to-merged-PR run and the full live behavioral replay suite still need validation
 on the operator's dedicated runner before unattended use.
 
+For this fork (`outerspacetronaut/watcher`) only, the trusted launcher's
+`--operator-draft-pilot` option limits PR creation to drafts targeting
+`feat/codex-backend`. Merge and ready-for-review operations are unavailable.
+See the [W530 pilot guide](../deploy/w530-pilot/README.md) for setup and the
+remaining qualification gates.
+
 ## Set up the runner
 
 Use the dedicated disposable Linux box in [getting-started.md](getting-started.md),
