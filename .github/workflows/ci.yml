@@ -95,6 +95,11 @@ jobs:
       - name: Shared resource admission (offline)
         run: python3 bin/test-resource-guard.py
 
+      - name: W530 operator policy/mailbox (offline)
+        run: |
+          python3 deploy/w530-pilot/test-operator-bridge.py
+          python3 deploy/w530-pilot/test-operator-runtime.py MailboxTests
+
       - name: The deployer suite
         run: bash bin/test-deploy.sh
 

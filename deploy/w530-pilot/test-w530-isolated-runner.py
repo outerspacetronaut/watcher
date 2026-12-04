@@ -511,8 +511,21 @@ print('NATIVE_WORKSPACE_PASS')
         fake_gh.unlink()
         fake_gh.write_text('''#!/bin/sh
 if [ "$#" -eq 4 ] && [ "$1" = "repo" ] && [ "$2" = "view" ] && [ "$3" = "outerspacetronaut/watcher" ] && [ "$4" = "--json=nameWithOwner" ]; then
-    printf '%s\n' '{"nameWithOwner":"outerspacetronaut/watcher"}'
-    exit 0
+    attempts="${0%/*}/.repo-view-attempts"
+    count=0
+    if [ -f "$attempts" ]; then
+        IFS= read -r count < "$attempts" || exit 90
+    fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$attempts" || exit 90
+    if [ "$count" -eq 1 ]; then
+        printf '%s\n' 'simulated remote temporary failure' >&2
+        exit 75
+    fi
+    if [ "$count" -eq 2 ]; then
+        printf '%s\n' '{"nameWithOwner":"outerspacetronaut/watcher"}'
+        exit 0
+    fi
 fi
 printf '%s\n' 'unexpected fake gh invocation' >&2
 exit 90
@@ -539,6 +552,11 @@ assert refused.returncode==78,(refused.returncode,refused.stdout,refused.stderr)
 assert not refused.stdout,refused.stdout
 assert 'operator refused: unsupported gh group' in refused.stderr,refused.stderr
 assert 'SYNTHETIC_OPERATOR_GITHUB_CANARY' not in refused.stderr,refused.stderr
+temporary=subprocess.run(['gh','repo','view','--json','nameWithOwner','--jq','.nameWithOwner'],capture_output=True,text=True,timeout=15)
+assert temporary.returncode==75,(temporary.returncode,temporary.stdout,temporary.stderr)
+assert not temporary.stdout,temporary.stdout
+assert 'simulated remote temporary failure' in temporary.stderr,temporary.stderr
+assert 'operator refused:' not in temporary.stderr,temporary.stderr
 result=subprocess.run(['gh','repo','view','--json','nameWithOwner','--jq','.nameWithOwner'],capture_output=True,text=True,timeout=15)
 assert result.returncode==0,(result.returncode,result.stdout,result.stderr)
 assert result.stdout.strip()=='outerspacetronaut/watcher',result.stdout
@@ -548,7 +566,9 @@ print('OPERATOR_BRIDGE_FAILURE_RETRY_PASS')
                               network=True, model_profile=True, operator=operator_scope,
                               tools_root=operator_tools_root))
         check('OPERATOR_BRIDGE_FAILURE_RETRY_PASS' in out,
-              'isolated model sees bounded refusal then retries a credential-free jq read')
+              'isolated model sees policy refusal, remote deferral, then explicit credential-free retry')
+        check((operator_tools_root/'usr/bin/.repo-view-attempts').read_text().strip()=='2',
+              'operator performs exactly one explicit read retry and never auto-replays')
         retained=list((profile/'model-state').glob('watcher-operator-*'))
         check(len(retained)==1 and any(retained[0].iterdir()),
               'operator mailbox evidence is retained after joined model exit')

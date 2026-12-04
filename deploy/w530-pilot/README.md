@@ -87,6 +87,13 @@ stdio, cancellation immediately before sandbox release, and a leader that exits
 before its descendants all trigger joined cleanup. Mailbox evidence is retained
 for reconciliation, but it is not an authorization token or a recovery backup.
 
+Fixed-command exits are returned to the model unchanged. The parent never
+automatically replays a GitHub or board command: a bounded client may explicitly
+retry an idempotent read inside the same request window, while mutating commands
+still require operation-specific reconciliation before any retry. The credential-
+free profile test simulates one remote exit 75 followed by one exact read retry and
+also proves that policy refusals remain distinct exit 78 results.
+
 The operator bridge does not by itself qualify a worker identity, a real board
 flow, unattended dispatch, Diem delivery, review, CI, merge, or deployment. Do
 not point it at the current administrator credential for unattended model use.

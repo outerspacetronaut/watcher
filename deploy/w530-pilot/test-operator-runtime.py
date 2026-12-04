@@ -106,6 +106,41 @@ class MailboxTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(result, {"exit_code": 7, "stdout": "7", "stderr": "bounded"})
 
+    def test_command_deferral_requires_explicit_retry_and_keeps_parent_available(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = mailbox(root)
+            class Transient:
+                calls = 0
+                def execute(self, request):
+                    self.calls += 1
+                    if self.calls == 1:
+                        return {"exit_code": 75, "stdout": "", "stderr": "temporary"}
+                    return {"exit_code": 0, "stdout": request.argv[-1] + "\n", "stderr": ""}
+            executor = Transient()
+            parent = OperatorParent(path, executor, RUN, time.monotonic() + 10)
+
+            def call():
+                result = {}
+                thread = threading.Thread(target=lambda: result.update(submit(
+                    ["board", "show", "7"], path, RUN, time.monotonic() + 10)))
+                thread.start()
+                until = time.monotonic() + 10
+                while thread.is_alive() and time.monotonic() < until:
+                    parent.service_once()
+                    time.sleep(.01)
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+                return result
+
+            first = call()
+            second = call()
+            parent.close()
+            self.assertEqual(first, {"exit_code": 75, "stdout": "", "stderr": "temporary"})
+            self.assertEqual(second, {"exit_code": 0, "stdout": "7\n", "stderr": ""})
+            self.assertEqual(executor.calls, 2)
+            self.assertEqual(parent.errors, 0)
+            self.assertEqual(parent.window.attempts, 2)
+
 
 class ExecutorTests(unittest.TestCase):
     def make(self, root, capture=None, expected=SHA):
