@@ -71,7 +71,7 @@ def descendants(pid):
 
 
 def start(profile, argv, network=False, fault=None, seconds=30, guarded=False,
-          model_profile=False, native_root=None, operator=None):
+          model_profile=False, native_root=None, operator=None, tools_root=None):
     # Override the profile in the trusted operator test process only. The public
     # launcher exposes no arbitrary host mount or profile selection switch.
     code = (
@@ -82,6 +82,8 @@ def start(profile, argv, network=False, fault=None, seconds=30, guarded=False,
     )
     if native_root is not None:
         code += f"m.CODEX=pathlib.Path({str(native_root)!r}); "
+    if tools_root is not None:
+        code += f"m.TOOLS=pathlib.Path({str(tools_root)!r}); "
     if fault == "policy":
         code += "m.network_policy=lambda *a: (_ for _ in ()).throw(RuntimeError('injected policy failure')); "
     elif fault == "cancel":
@@ -503,6 +505,20 @@ print('NATIVE_WORKSPACE_PASS')
         check((profile/'model-work/native-workspace-allowed').read_text()=='allowed', 'native workspace write persists in model root')
         check((profile/'home/.codex/native-state-canary').read_text()==auth_before, 'native workspace cannot mutate mounted authentication state')
 
+        operator_tools_root = profile / 'operator-tools-root'
+        shutil.copytree(ROOT / 'tools', operator_tools_root, copy_function=os.link, symlinks=True)
+        fake_gh = operator_tools_root / 'usr/bin/gh'
+        fake_gh.unlink()
+        fake_gh.write_text('''#!/bin/sh
+if [ "$#" -eq 4 ] && [ "$1" = "repo" ] && [ "$2" = "view" ] && [ "$3" = "outerspacetronaut/watcher" ] && [ "$4" = "--json=nameWithOwner" ]; then
+    printf '%s\n' '{"nameWithOwner":"outerspacetronaut/watcher"}'
+    exit 0
+fi
+printf '%s\n' 'unexpected fake gh invocation' >&2
+exit 90
+''')
+        fake_gh.chmod(0o755)
+
         operator_checkout = profile / 'model-work/operator-fixture'
         operator_checkout.mkdir()
         subprocess.run(['git','init','-q','-b','card-7'],cwd=operator_checkout,check=True)
@@ -518,15 +534,21 @@ print('NATIVE_WORKSPACE_PASS')
 assert os.environ['WATCHER_OPERATOR_MAILBOX'].startswith('/state/watcher-operator-')
 assert len(os.environ['WATCHER_OPERATOR_RUN_ID'])==32
 assert not pathlib.Path('/home/watcher/.config/gh/hosts.yml').exists()
+refused=subprocess.run(['gh','api','user'],capture_output=True,text=True,timeout=15)
+assert refused.returncode==78,(refused.returncode,refused.stdout,refused.stderr)
+assert not refused.stdout,refused.stdout
+assert 'operator refused: unsupported gh group' in refused.stderr,refused.stderr
+assert 'SYNTHETIC_OPERATOR_GITHUB_CANARY' not in refused.stderr,refused.stderr
 result=subprocess.run(['gh','repo','view','--json','nameWithOwner','--jq','.nameWithOwner'],capture_output=True,text=True,timeout=15)
 assert result.returncode==0,(result.returncode,result.stdout,result.stderr)
 assert result.stdout.strip()=='outerspacetronaut/watcher',result.stdout
-print('OPERATOR_BRIDGE_PASS')
+print('OPERATOR_BRIDGE_FAILURE_RETRY_PASS')
 """
         out, _ = finish(start(profile, ['/usr/bin/python3','-I','-S','-c',operator_probe],
-                              network=True, model_profile=True, operator=operator_scope))
-        check('OPERATOR_BRIDGE_PASS' in out,
-              'isolated model uses bounded outer mailbox and credential-free jq result')
+                              network=True, model_profile=True, operator=operator_scope,
+                              tools_root=operator_tools_root))
+        check('OPERATOR_BRIDGE_FAILURE_RETRY_PASS' in out,
+              'isolated model sees bounded refusal then retries a credential-free jq read')
         retained=list((profile/'model-state').glob('watcher-operator-*'))
         check(len(retained)==1 and any(retained[0].iterdir()),
               'operator mailbox evidence is retained after joined model exit')
