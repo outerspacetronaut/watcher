@@ -189,7 +189,14 @@ def git_head(checkout, deadline=None, cancel=None):
 
 def git_write_roots(checkout):
     with git_metadata(checkout) as (_common, _source, _worktree, path):
-        return [str(Path(checkout).parent), str(path)]
+        roots = [str(Path(checkout).parent), str(path)]
+        if _source != _common:
+            # Native Codex protects the exact linked admin directory read-only.
+            # Granting its common-.git ancestor does not override that mount.
+            # git_metadata already pinned this fixed layout and both backlinks;
+            # never use the builder's pointer contents to choose another root.
+            roots.append(str(path / 'worktrees' / Path(checkout).name))
+        return roots
 
 
 @contextmanager

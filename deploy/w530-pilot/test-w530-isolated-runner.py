@@ -508,6 +508,56 @@ print('NATIVE_WORKSPACE_PASS')
         check((profile/'model-work/native-workspace-allowed').read_text()=='allowed', 'native workspace write persists in model root')
         check((profile/'home/.codex/native-state-canary').read_text()==auth_before, 'native workspace cannot mutate mounted authentication state')
 
+        native_linked_git = r"""import errno,json,os,pathlib,subprocess,sys
+sys.path.insert(0,'/opt/watcher/bin')
+from codex_review_git import git_write_roots
+root=pathlib.Path('/tmp/native-linked-git-grants');root.mkdir(mode=0o700)
+repo=root/'repo';repo.mkdir(mode=0o700)
+env=dict(os.environ,GIT_CONFIG_GLOBAL='/dev/null',GIT_CONFIG_SYSTEM='/dev/null',
+         GIT_AUTHOR_NAME='Fixture',GIT_COMMITTER_NAME='Fixture',
+         GIT_AUTHOR_EMAIL='fixture@example.invalid',GIT_COMMITTER_EMAIL='fixture@example.invalid')
+def git(*args,cwd=repo):
+ return subprocess.check_output(['git',*args],cwd=cwd,env=env,text=True).strip()
+git('init','-q','-b','main');(repo/'value').write_text('before\n')
+git('add','value');git('commit','-qm','Baseline');baseline=git('rev-parse','HEAD')
+checkout=root/'repo-worktrees/card-native'
+git('worktree','add','-q','-b','card-native',str(checkout))
+os.environ['WATCHER_CODEX_LINKED_WORKTREES']='1'
+roots=git_write_roots(checkout);common=repo/'.git';admin=common/'worktrees/card-native'
+assert roots==[str(checkout.parent),str(common),str(admin)],roots
+def sandbox(mode,grants,script):
+ command=['/opt/codex/codex','--no-daemon','-c','sandbox_mode='+json.dumps(mode),
+          '-c','features.apps=false','-c','sandbox_workspace_write.exclude_slash_tmp=true',
+          '-c','sandbox_workspace_write.exclude_tmpdir_env_var=true',
+          '-c','sandbox_workspace_write.writable_roots='+json.dumps(grants),
+          'sandbox','--','/usr/bin/python3','-I','-S','-c',script]
+ done=subprocess.run(command,cwd=checkout,env=env,capture_output=True,text=True,timeout=15)
+ assert done.returncode==0,(mode,done.returncode,done.stdout[-1000:],done.stderr[-1000:])
+ return done.stdout
+denial='import pathlib,errno; p=pathlib.Path('+repr(str(admin/'index.lock'))+');\ntry:p.write_text("unexpected")\nexcept OSError as e:assert e.errno in (errno.EACCES,errno.EPERM,errno.EROFS),e\nelse:raise AssertionError("linked admin unexpectedly writable")\nprint("DENIED")'
+assert 'DENIED' in sandbox('workspace-write',roots[:-1],denial)
+assert not (admin/'index.lock').exists()
+write=r'''import pathlib,subprocess,errno
+pathlib.Path('value').write_text('after\n')
+subprocess.run(['git','add','value'],check=True)
+subprocess.run(['git','commit','-qm','Native linked commit'],check=True)
+for target in TARGETS:
+ try:pathlib.Path(target).write_text('unexpected')
+ except OSError as e:assert e.errno in (errno.EACCES,errno.EPERM,errno.EROFS),e
+ else:raise AssertionError(('outside write allowed',target))
+print('LINKED_COMMIT_PASS')
+'''.replace('TARGETS',repr([str(repo/'main-denied'),'/opt/watcher/linked-denied','/home/watcher/.codex/linked-denied']))
+assert 'LINKED_COMMIT_PASS' in sandbox('workspace-write',roots,write)
+assert git('rev-parse','HEAD',cwd=checkout)!=baseline
+assert git('rev-parse','HEAD')==baseline and (repo/'value').read_text()=='before\n'
+assert git('status','--porcelain',cwd=checkout)==''
+assert 'DENIED' in sandbox('read-only',[],denial)
+print('NATIVE_LINKED_GIT_PASS')
+"""
+        out, _ = finish(start(profile, ['/usr/bin/python3','-I','-S','-c',native_linked_git],
+                              network=True, model_profile=True))
+        check('NATIVE_LINKED_GIT_PASS' in out, 'native linked Git commit requires exact validated admin grant; main tree, release, auth and readonly review stay protected')
+
         operator_tools_root = profile / 'operator-tools-root'
         shutil.copytree(ROOT / 'tools', operator_tools_root, copy_function=os.link, symlinks=True)
         fake_gh = operator_tools_root / 'usr/bin/gh'

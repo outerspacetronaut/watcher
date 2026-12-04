@@ -328,8 +328,10 @@ class Reviews(unittest.TestCase):
             self.assertEqual(git_head(self.checkout), self.sha)
             self.assertEqual(self.run_review()['commit'], self.sha)
             self.assertEqual(git_write_roots(self.checkout),
-                             [str(self.checkout.parent), str(main / '.git')])
+                             [str(self.checkout.parent), str(main / '.git'), str(metadata)])
             self.assertNotIn(str(main), git_write_roots(self.checkout))
+            self.assertNotIn(str(main.parent), git_write_roots(self.checkout))
+            self.assertNotIn(str(metadata.parent / 'another-card'), git_write_roots(self.checkout))
 
     def test_linked_pointer_bounds_and_symlinked_ancestors_fail_closed(self):
         main, metadata = self.linked_checkout()

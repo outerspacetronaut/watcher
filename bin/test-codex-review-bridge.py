@@ -203,12 +203,16 @@ class BridgeTests(unittest.TestCase):
         grants = [a for a in calls[0]['args'] if a.startswith('sandbox_workspace_write.writable_roots=')]
         self.assertEqual(len(grants), 1)
         self.assertEqual(json.loads(grants[0].split('=', 1)[1]),
-                         [str(checkout.parent), str(main / '.git')])
+                         [str(checkout.parent), str(main / '.git'),
+                          str(main / '.git/worktrees' / checkout.name)])
         self.assertIn('read-only', calls[1]['args'])
         self.assertFalse(any('writable_roots' in a for a in calls[1]['args']))
         self.assertNotIn('--add-dir', calls[1]['args'])
         self.assertEqual([calls[0]['args'][i+1] for i,a in enumerate(calls[0]['args']) if a=='--add-dir'],
-                         [str(checkout.parent), str(main / '.git')])
+                         [str(checkout.parent), str(main / '.git'),
+                          str(main / '.git/worktrees' / checkout.name)])
+        self.assertNotIn(str(main), calls[0]['args'])
+        self.assertNotIn(str(main.parent), calls[0]['args'])
 
     def test_browser_operation_respects_short_independent_review_deadline(self):
         settings=self.browser_config()
