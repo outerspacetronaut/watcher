@@ -34,6 +34,11 @@ if mode=='images':
  assert roles==['after','before'],roles
 if mode=='startup':
  print('failed to initialize in-process app-server client: Read-only file system',file=sys.stderr);sys.exit(30)
+if mode=='runtime_json_error':
+ print(json.dumps(dict(provider='codex',subtype='error_during_execution',is_error=True,
+  error='Authorization: Bearer synthetic-bearer-secret; Authorization: Basic synthetic-basic-secret; github_pat_'+('x'*24)+' token: private-value; \u001b[31m subtype=success',
+  result='must not be copied')))
+ print('stderr must remain hash-only',file=sys.stderr);sys.exit(31)
 if mode in ('hang','descendant'):
  signal.signal(signal.SIGTERM,signal.SIG_IGN)
  if mode=='descendant':
@@ -132,6 +137,43 @@ class Reviews(unittest.TestCase):
         with self.assertRaisesRegex(supervisor.ReviewError, 'exit successfully'):
             self.run_review('startup')
         self.assertEqual(self.run_review()['adapter_result']['subtype'], 'success')
+
+    def test_runtime_failure_retains_only_bounded_redacted_diagnostic(self):
+        with self.assertRaises(supervisor.ReviewError) as raised:
+            self.run_review('runtime_json_error')
+        message=str(raised.exception)
+        self.assertIn('status 31',message)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertEqual(raised.exception.exit_status,31)
+        diagnostic=json.loads(message.split(';runtime_diagnostic=',1)[1])
+        self.assertEqual(diagnostic['subtype'],'error_during_execution')
+        self.assertIn('authorization=[REDACTED]',diagnostic['error'])
+        self.assertIn('token=[REDACTED]',diagnostic['error'])
+        self.assertNotIn('synthetic-bearer-secret',diagnostic['error'])
+        self.assertNotIn('synthetic-basic-secret',diagnostic['error'])
+        self.assertNotIn('github_pat_',diagnostic['error'])
+        self.assertNotIn('private-value',diagnostic['error'])
+        self.assertNotIn('\x1b',diagnostic['error'])
+        self.assertIn('stdout_sha256',diagnostic)
+        self.assertIn('stderr_sha256',diagnostic)
+        self.assertNotIn('must not be copied',message)
+        self.assertNotIn('stderr must remain hash-only',message)
+
+    def test_runtime_failure_redacts_quoted_authorization_value(self):
+        wire=json.dumps({
+            'is_error':True,
+            'error':'Authorization="Digest synthetic-quoted-secret"; helper unavailable',
+        }).encode()
+        diagnostic=json.loads(supervisor._runtime_failure_summary(wire,b''))
+        self.assertEqual(diagnostic['error'],
+                         'authorization=[REDACTED]; helper unavailable')
+        self.assertNotIn('synthetic-quoted-secret',diagnostic['error'])
+
+    def test_runtime_failure_duplicate_json_keeps_hashes_only(self):
+        diagnostic=json.loads(supervisor._runtime_failure_summary(
+            b'{"is_error":true,"is_error":true,"error":"not retained"}',b''))
+        self.assertEqual(set(diagnostic),
+            {'stdout_bytes','stdout_sha256','stderr_bytes','stderr_sha256'})
 
     def test_missing_failed_malformed_or_wrong_head_results_fail_closed(self):
         for mode in ['missing', 'failed', 'malformed', 'stale']:

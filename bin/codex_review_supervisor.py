@@ -6,6 +6,7 @@ SIGINT/TERM and bounded failures clean the owned process group. SIGKILL, escapin
 descendants and owner death still require an externally qualified supervisor;
 this module is not global fencing or a complete unattended recovery arrangement.
 """
+import hashlib
 import json
 import math
 import os
@@ -165,6 +166,11 @@ def _capture(command, cwd, env, deadline, cancel=None, pass_fds=(), *,
         if info.si_code != os.CLD_EXITED or info.si_status not in accepted_statuses:
             error=ReviewError('review runtime did not exit successfully (status %s)' % info.si_status)
             error.exit_status=info.si_status if info.si_code==os.CLD_EXITED else None
+            # The streams are already bounded above. Retain them only on this
+            # in-process exception so the trusted caller can extract a redacted,
+            # bounded diagnostic. They are never copied into a verdict.
+            error.runtime_stdout=bytes(output['stdout'])
+            error.runtime_stderr=bytes(output['stderr'])
             raise error
         check_signal()
         wire = bytes(output['stdout'])
@@ -181,6 +187,42 @@ def _capture(command, cwd, env, deadline, cancel=None, pass_fds=(), *,
                 signal.signal(sig, handler)
     check_signal()
     return (wire, info.si_status) if return_status else wire
+
+
+def _runtime_failure_summary(stdout, stderr):
+    """Return structured bounded evidence without treating output as a verdict."""
+    detail={
+        'stdout_bytes':len(stdout), 'stdout_sha256':hashlib.sha256(stdout).hexdigest(),
+        'stderr_bytes':len(stderr), 'stderr_sha256':hashlib.sha256(stderr).hexdigest(),
+    }
+    try:
+        def strict(pairs):
+            result={}
+            for key,value in pairs:
+                if key in result:raise ValueError('duplicate field')
+                result[key]=value
+            return result
+        result=json.loads(stdout,object_pairs_hook=strict)
+    except (ValueError,UnicodeError,RecursionError):
+        return json.dumps(detail,sort_keys=True,separators=(',',':'))
+    if type(result) is not dict or result.get('is_error') is not True:
+        return json.dumps(detail,sort_keys=True,separators=(',',':'))
+    subtype=result.get('subtype')
+    if type(subtype) is str and re.fullmatch(r'[a-z0-9_]{1,64}',subtype):
+        detail['subtype']=subtype
+    message=result.get('error')
+    if type(message) is str:
+        message=' '.join(message.split())
+        message=''.join(character if character.isprintable() else '?' for character in message)
+        message=re.sub(r'(?i)\bauthorization\b\s*[:=]\s*[^,;]+',
+                       'authorization=[REDACTED]',message)
+        message=re.sub(r'(?i)\bbearer\s+[^\s,;]+','bearer [REDACTED]',message)
+        message=re.sub(r'(?i)\b(token|password|secret|api[_-]?key)\b\s*[:=]\s*[^\s,;]+',
+                       r'\1=[REDACTED]',message)
+        message=re.sub(r'\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b',
+                       '[REDACTED]',message)
+        detail['error']=message[:2048]
+    return json.dumps(detail,sort_keys=True,separators=(',',':'))
 
 
 def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=None, cancel=None):
@@ -231,7 +273,18 @@ def execute_review(request, checkout, *, timeout=300, parent_env=None, launcher=
             path.write_bytes(image)
             path.chmod(0o600)
             command += ['--image', str(path),'--image-role',labels[i]]
-        wire = _capture(command, checkout, env, deadline, cancel=cancel)
+        try:
+            wire = _capture(command, checkout, env, deadline, cancel=cancel)
+        except ReviewError as exc:
+            stdout=getattr(exc,'runtime_stdout',b'')
+            stderr=getattr(exc,'runtime_stderr',b'')
+            if stdout or stderr:
+                summary=_runtime_failure_summary(stdout,stderr)
+                exc.runtime_stdout=b'';exc.runtime_stderr=b''
+                wrapped=ReviewError(str(exc)+';runtime_diagnostic='+summary)
+                wrapped.exit_status=getattr(exc,'exit_status',None)
+                raise wrapped from None
+            raise
     _checkout(checkout, request.commit, deadline, cancel, home)
     def strict(pairs):
         result = {}
