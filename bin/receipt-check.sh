@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# receipt-check.sh <pr-number>: the CI-side half of the review receipt (card #142).
+# receipt-check.sh <pr-number> [expected-head-sha]: the CI-side review receipt gate.
 # `commands/watch.md` §3 has the tick post `🤖 reviewer: <first line>` (and `🤖 usability:`
 # for a screen change) as a PR comment once each pass runs. This script reads those
 # comments back and exits 0 only when the newest one names the PR's *current* head
@@ -8,7 +8,9 @@
 # review, fails instead of merging silently. Read-only: it never posts anything itself.
 #
 #   bin/receipt-check.sh <pr-number>
+#   bin/receipt-check.sh <pr-number> <expected-head-sha>  # manual CI recovery
 #
+# The optional SHA additionally binds a manual dispatch to that PR's exact current head.
 # RECEIPT_GATE_PATHS: paths that always need a `reviewer` receipt, even when every changed
 # file is a `.md` — the merge gate itself (`agents/reviewer.md`'s own "docs-only ... except
 # the merge gate" rule). Default is this repo's own gate; a project overrides it from its
@@ -18,6 +20,7 @@
 set -euo pipefail
 
 pr="${1:?usage: receipt-check.sh <pr-number>}"
+expected_sha="${2:-}"
 gate_paths="${RECEIPT_GATE_PATHS:-.github/workflows deploy agents/reviewer.md agents/usability.md commands/watch.md docs/how-it-works.md evals bin/eval.sh}"
 screen_paths="${RECEIPT_SCREEN_PATHS:-}"
 
@@ -35,6 +38,11 @@ path_in() {
 }
 
 sha="$(gh pr view "$pr" --json headRefOid --jq .headRefOid)"
+if [ -n "$expected_sha" ] && [ "$sha" != "$expected_sha" ]; then
+  echo "receipt-check: PR head $sha does not match dispatched head $expected_sha"
+  exit 1
+fi
+
 # `gh pr view --json files` truncates past 100 files; `--paginate` on the REST endpoint
 # does not, so a large PR's later files still count toward needs_review.
 files="$(gh api --paginate "repos/{owner}/{repo}/pulls/$pr/files" --jq '.[].filename')"

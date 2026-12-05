@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 #
+# GPT/Codex fork: set WATCHER_CLAUDE to bin/codex-runner.py in each project, set
+# both legacy CLI limits to 0, and retain a finite watchdog. Claude remains the
+# runtime default described below. GPT auth/sandbox/accounting differ; see
+# docs/codex.md and docs/threat-model.md for the current provider-specific contract.
+#
 # The watcher's spawner: a systemd-kept-alive loop with no Claude session of its own. It
 # polls one project's board once a minute and starts `claude -p "/watch <n>"` only when a
 # claimable card exists. One spawner that refuses to start a second tick while one runs IS
@@ -189,7 +194,13 @@ export SLACK_WEBHOOK_URL="${SLACK_WEBHOOK_URL:-}" SLACK_MENTION="${SLACK_MENTION
 # (watcher#3). GH_REPO pins every repo-scoped gh call here AND in board.py (a child).
 PROJECT_REPO="${PROJECT_REPO:-$(git -C "$WATCHER_ROOT" remote get-url origin 2>/dev/null | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')}"
 [ -n "$PROJECT_REPO" ] && export GH_REPO="$PROJECT_REPO"
-WATCHER_CLAUDE="${WATCHER_CLAUDE:-claude}"
+if [ "${WATCHER_MANAGED_TICKS:-0}" = 1 ]; then
+  # Qualification mode is tied to this reviewed release's adapter before launch.
+  # Environment flags and a later provider JSON field cannot qualify a legacy CLI.
+  WATCHER_CLAUDE="$WATCHER_HERE/codex-runner.py"
+else
+  WATCHER_CLAUDE="${WATCHER_CLAUDE:-claude}"
+fi
 # What a tick's SHELL finds as `claude` is bin/shim/claude, not the binary: Claude Code strips
 # CLAUDE_CODE_OAUTH_TOKEN from the environment of every Bash tool call, so a `claude` the tick
 # ran from the shell (riffmap's RIFFMAP_BACKEND=claude|record pipeline, a probe, an eval) was
@@ -231,6 +242,13 @@ TICK_TIMEOUT="${TICK_TIMEOUT:-150}"
 TICK_MAX_TURNS="${TICK_MAX_TURNS:-400}"
 TICK_MAX_BUDGET_USD="${TICK_MAX_BUDGET_USD:-15}"
 POLL_INTERVAL="${POLL_INTERVAL:-60}"
+# Restricted foreground qualification only; legacy/default daemon remains unchanged.
+MANAGED_TICKS="${WATCHER_MANAGED_TICKS:-0}"
+case "$MANAGED_TICKS" in 0|1) ;; *) echo "spawn.sh: WATCHER_MANAGED_TICKS must be 0 or 1" >&2; exit 78 ;; esac
+if [ "$MANAGED_TICKS" = 1 ] && [ "${WATCHER_CODEX_REVIEW_BRIDGE:-0}" != 1 ]; then
+  echo "spawn.sh: managed ticks require the restricted owning Codex bridge" >&2
+  exit 78
+fi
 # Self-pull. Off by default: a project opts in from its env file, because pulling from
 # Ready means the loop starts work nobody handed it, and that is a policy choice, not a
 # default. With it on, Ready is the THIRD place a card can come from, tried only after
@@ -296,20 +314,26 @@ wsleep() {
 
 usage() {
   cat <<USAGE >&2
-Usage: bin/spawn.sh [--dry-run | --once]
+Usage: bin/spawn.sh [--dry-run | --once [--recover-systemd <generation>]]
   (no flags)   the daemon loop systemd runs
   --dry-run    print the pick and the exact claude command, launch/write/claim nothing, exit 0
   --once       run one poll iteration and exit (tests)
+  --recover-systemd <generation>
+               after qualified owner death, create its supervisor receipt and reconcile
+               the exact terminal generation without polling or starting a worker
 USAGE
 }
 
 DRY_RUN=0
 ONCE=0
+RECOVER_SYSTEMD=
+RECOVER_SYSTEMD_SET=0
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --dry-run) DRY_RUN=1 ;;
       --once) ONCE=1 ;;
+      --recover-systemd) shift; [ $# -gt 0 ] || { echo "spawn.sh: --recover-systemd requires a generation" >&2; exit 2; }; RECOVER_SYSTEMD="$1"; RECOVER_SYSTEMD_SET=1 ;;
       -h|--help) usage; exit 0 ;;
       *) echo "spawn.sh: unknown argument '$1'" >&2; usage; exit 2 ;;
     esac
@@ -876,8 +900,23 @@ Reply A, B or C on this card, or say which way you lean, then move it.
 # the result block, which is not enough for a post-mortem — riffmap #359 (September 16,
 # 2026) shipped a wrong fix and nobody could tell afterwards whether the tick had opened the
 # card's screenshot. Disk is cheap; `claude`'s own cleanup (cleanupPeriodDays) ages them out.
+managed_backend_args() {
+  MANAGED_BACKEND=("$WATCHER_REAL_CLAUDE" -p "$LANE_COMMAND $1" --dangerously-skip-permissions
+    --max-turns "$TICK_MAX_TURNS" --max-budget-usd "$TICK_MAX_BUDGET_USD"
+    --session-seconds "$MANAGED_SESSION_SECONDS" --output-format json)
+}
+
 print_claude_cmd() {
   local n="$1" dir="$2" ts="$3"
+  if [ "$MANAGED_TICKS" = 1 ]; then
+    managed_backend_args "$n"
+    printf 'PATH=%q WATCHER_REAL_CLAUDE=%q WATCHER_LEDGER_CALLER=%q ' "$WATCHER_SHIM_DIR:$PATH" "$WATCHER_REAL_CLAUDE" "tick:$PROJECT_NAME:$n"
+    printf 'python3 %q --state %q run --card %q --result %q --cwd %q --seconds %q -- ' \
+      "$WATCHER_HERE/managed_tick.py" "$WATCHER_STATE" "$n" "$WATCHER_LOGS/card-$n-$ts-NEW-GENERATION.json" "$dir" "${WATCHER_TICK_TIMEOUT_SEC:-$(( TICK_TIMEOUT * 60 ))}"
+    printf '%q ' "${MANAGED_BACKEND[@]}"
+    printf '\n'
+    return
+  fi
   cat <<EOF
 (cd "$dir" && PATH="$WATCHER_SHIM_DIR:\$PATH" WATCHER_REAL_CLAUDE="$WATCHER_REAL_CLAUDE" \\
   WATCHER_LEDGER_CALLER="tick:$PROJECT_NAME:$n" \\
@@ -1017,11 +1056,98 @@ prepare_worktree() {
 }
 
 # --- section 1, steps 5 (launch) + 6 (watchdog) -------------------------------------------
+# Generation-specific terminal bookkeeping. These records never expire ownership.
+# Call the bounded entry point through the common light session/project guard; only
+# actual intensive stages take host-heavy. The helper retains inherited descriptors.
+managed_execution() { python3 "$WATCHER_HERE/managed_tick.py" --state "$WATCHER_STATE" "$@"; }
+
+managed_info() {
+  local info fields
+  info="$(managed_execution inspect)" || return 75
+  fields="$(python3 -c 'import json,sys
+d=json.loads(sys.argv[1]); print("\t".join(str(d.get(k,"-")) for k in ("decision","card","rc","generation","result")))' "$info")" || return 75
+  IFS=$'\t' read -r EXECUTION_DECISION EXECUTION_CARD EXECUTION_RC EXECUTION_GENERATION EXECUTION_RESULT <<< "$fields"
+}
+
+managed_unclaim() {
+  local n="$1" show in_flight
+  show="$(board_show_retry "$n")" || return 75
+  in_flight="$(python3 -c 'import json,sys
+d=json.loads(sys.argv[1]); assert str(d.get("number"))==sys.argv[2] and isinstance(d.get("labels"),list)
+print("yes" if "in-flight" in d["labels"] else "no")' "$show" "$n")" || return 75
+  if [ "$in_flight" = yes ]; then
+    $WATCHER_BOARD unclaim "$n" || return 75
+    # A successful write response is not confirmation of the remote state.
+    show="$(board_show_retry "$n")" || return 75
+    python3 -c 'import json,sys
+d=json.loads(sys.argv[1]); assert str(d.get("number"))==sys.argv[2] and isinstance(d.get("labels"),list) and "in-flight" not in d["labels"]' "$show" "$n" || return 75
+  fi
+}
+
+handle_resource_deferred() {
+  local generation="$EXECUTION_GENERATION" n="$EXECUTION_CARD"
+  managed_unclaim "$n" || { log "#$n resource-deferred: board/claim uncertain; preserving execution and attempts"; return 75; }
+  managed_execution reconcile "$generation" >/dev/null || return 75
+  log "#$n resource-deferred: unfinished work retained; no failure attempt, Stuck move or failure notification"
+  return 75
+}
+
+reconcile_managed_execution() {
+  MANAGED_RECOVERY_HANDLED=0
+  MANAGED_RECOVERY_RC=0
+  managed_info || { log "managed owner/outcome unresolved; no new worker or claim release"; return 75; }
+  case "$EXECUTION_DECISION" in
+    none) return 0 ;;
+    reconciled) managed_execution reconcile "$EXECUTION_GENERATION" >/dev/null || return 75; return 0 ;;
+    deferred) handle_resource_deferred; return 75 ;;
+    terminal)
+      # Exact result and generation, never the newest log for a reused card number.
+      local recovered_rc=0
+      handle_exit "$EXECUTION_CARD" "$EXECUTION_RESULT" "$EXECUTION_RC" || recovered_rc=$?
+      # Return the recovered outcome without starting another model. Internal
+      # bookkeeping completion is not itself a new resource deferral.
+      MANAGED_RECOVERY_HANDLED=1
+      MANAGED_RECOVERY_RC="$recovered_rc"
+      return 0 ;;
+    *) return 75 ;;
+  esac
+}
+
+recover_managed_systemd() {
+  local generation="$1" recovery_rc=0 reconciliation_rc=0
+  # The ledger validates the exact generation, pinned manager invocation, SIGKILL
+  # terminal state and empty cgroup before it writes a supervisor-origin receipt.
+  # Only after that durable transition may the ordinary spawner reconcile remote
+  # state. This path never polls for another card or launches a backend.
+  managed_execution recover-systemd "$generation" >/dev/null || recovery_rc=$?
+  [ "$recovery_rc" = 0 ] || return "$recovery_rc"
+  reconcile_managed_execution || reconciliation_rc=$?
+  [ "$reconciliation_rc" = 0 ] || return "$reconciliation_rc"
+  if [ "$MANAGED_RECOVERY_HANDLED" != 1 ]; then
+    log "systemd recovery did not produce a terminal generation; no worker started"
+    return 75
+  fi
+  return "$MANAGED_RECOVERY_RC"
+}
+
 launch_tick() {
   local n="$1" dir="$2" ts out err rc
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  if [ "$MANAGED_TICKS" = 1 ]; then ts="$ts-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"; fi
   out="$WATCHER_LOGS/card-$n-$ts.json"
   err="$WATCHER_LOGS/card-$n-$ts.stderr"
+
+  if [ "$MANAGED_TICKS" = 1 ]; then
+    local timeout_secs="${WATCHER_TICK_TIMEOUT_SEC:-$(( TICK_TIMEOUT * 60 ))}"
+    TICK_START_EPOCH="$(date +%s)"
+    managed_backend_args "$n"
+    rc=0
+    PATH="$WATCHER_SHIM_DIR:$PATH" WATCHER_REAL_CLAUDE="$WATCHER_REAL_CLAUDE" WATCHER_LEDGER_CALLER="tick:$PROJECT_NAME:$n" \
+      managed_execution run --card "$n" --result "$out" --cwd "$dir" --seconds "$timeout_secs" -- \
+      "${MANAGED_BACKEND[@]}" 2> "$err" || rc=$?
+    RESULT_JSON="$out"; RESULT_RC="$rc"
+    return 0
+  fi
 
   echo "$n" > "$CURRENTFILE"
   log "launching tick for #$n in $dir -> $(basename "$out")"
@@ -1122,6 +1248,35 @@ print(eval(sys.argv[2]))
 ' "$1" "$2" 2>/dev/null || true
 }
 
+# Report only provider-appropriate usage. A missing receipt is not zero spend,
+# and a supervisor receipt cannot establish whether a model ran.
+result_usage_note() {
+  python3 - "$1" <<'PYUSAGE'
+import json, math, sys
+try:
+    with open(sys.argv[1]) as source:
+        result = json.load(source)
+    if not isinstance(result, dict):
+        result = {}
+except (OSError, ValueError):
+    result = {}
+provider = result.get("provider")
+quota = result.get("total_cost_usd")
+try:
+    valid_quota = type(quota) in (int, float) and math.isfinite(quota) and quota >= 0
+except OverflowError:
+    valid_quota = False
+if provider == "systemd-supervisor":
+    print("Supervisor interruption; model usage and cost unknown")
+elif provider == "codex":
+    print("Codex via ChatGPT; cost unavailable")
+elif provider in (None, "claude") and valid_quota:
+    print(f"Agent quota used: ~${quota} equivalent (subscription — not billed)")
+else:
+    print("Agent usage unavailable; cost unavailable")
+PYUSAGE
+}
+
 # The card's OPEN pull request, if the tick opened one: "<number> <url>", or nothing. Found
 # by the closing keyword in the body (`Closes #<n>` is what the merge acts on) rather than
 # by branch name — worktree.sh names the branch card-<n>, but a tick may rename it
@@ -1182,19 +1337,24 @@ keep_transcript() {
 
 handle_exit() {
   local n="$1" json="$2" rc="$3"
-  local subtype total_cost num_turns denials elapsed_min show has_in_flight is_closed is_in_progress attn attempts pr has_awaiting_rebuild
+  local subtype usage_note num_turns denials elapsed_min show has_in_flight is_closed is_in_progress attn attempts pr has_awaiting_rebuild
   local transcript="" transcript_note=""
+  local execution_generation=""
+  if [ "$MANAGED_TICKS" = 1 ]; then
+    managed_info || return 75
+    [ "$EXECUTION_CARD" = "$n" ] && [ "$EXECUTION_RESULT" = "$json" ] && [ "$EXECUTION_RC" = "$rc" ] || return 75
+    execution_generation="$EXECUTION_GENERATION"
+    if [ "$EXECUTION_DECISION" = deferred ]; then handle_resource_deferred; return 75; fi
+    [ "$EXECUTION_DECISION" = terminal ] || return 75
+  fi
 
   subtype="$(json_field "$json" 'd.get("subtype","unknown")')"; subtype="${subtype:-unknown}"
-  total_cost="$(json_field "$json" 'd.get("total_cost_usd","")')"
+  usage_note="$(result_usage_note "$json")"
   num_turns="$(json_field "$json" 'd.get("num_turns","")')"
   denials="$(json_field "$json" '(len(d.get("permission_denials")) if isinstance(d.get("permission_denials"),list) else d.get("permission_denials",0)) or 0')"
   elapsed_min=$(( ( $(date +%s) - ${TICK_START_EPOCH:-$(date +%s)} ) / 60 ))
 
-  # `quota`, not `cost`: the box runs on a subscription, so this number is tokens x API
-  # list price computed client-side, never a bill (docs/how-it-works.md, "The dollar
-  # figure is quota, not a bill").
-  log "tick #$n exited rc=$rc subtype=$subtype quota~\$${total_cost:-?} turns=${num_turns:-?} denials=${denials:-0}"
+  log "tick #$n exited rc=$rc subtype=$subtype usage=$usage_note turns=${num_turns:-?} denials=${denials:-0}"
 
   # Card #143: a tick that did not succeed (an empty/unparseable result counts as
   # "unknown", above) may have died with no record but its own session transcript. Keep it
@@ -1243,8 +1403,17 @@ handle_exit() {
 "skipping the sweeper/Stuck/worktree-cleanup steps for this exit. The next poll's "\
 "reconcile_stale_current will retry board.py show for #$n before picking a card. "\
 "Last output: $show"
+    if [ "$MANAGED_TICKS" = 1 ]; then return 75; fi
     [ "$subtype" = "success" ]
     return
+  fi
+
+  if [ "$MANAGED_TICKS" = 1 ]; then
+    python3 -c 'import json,sys
+d=json.loads(sys.argv[1]); assert str(d.get("number"))==sys.argv[2] and isinstance(d.get("labels"),list) and d.get("state") in ("OPEN","CLOSED") and isinstance(d.get("status"),str)' "$show" "$n" || return 75
+    # Managed recovery must know both board and PR state before releasing a claim
+    # or consuming an attempt. Cache this read; failure is a real deferral.
+    pr="$(open_pr_for "$n")" || { log "handle_exit: current PR state for #$n is uncertain; preserving the terminal generation"; return 75; }
   fi
 
   has_in_flight="$(python3 -c 'import json,sys
@@ -1296,7 +1465,11 @@ except Exception:
 
   # Only ever sweeps the card THIS run holds — never a claim it did not make.
   if [ "$has_in_flight" = yes ] && [ "$(cat "$CURRENTFILE" 2>/dev/null || true)" = "$n" ]; then
+    if [ "$MANAGED_TICKS" = 1 ]; then
+      managed_unclaim "$n" || return 75
+    else
     $WATCHER_BOARD unclaim "$n" || log "unclaim failed for #$n"
+    fi
     # Two exits look identical from here — the tick's process is gone, the card still
     # in-flight — and the owner reads them very differently. A run that DIED holding the card is
     # the failure the second wording below was written for. A run that opened the card's PR
@@ -1317,14 +1490,16 @@ $transcript_note
 
 </details>"
     fi
-    pr="$(open_pr_for "$n" || true)"
+    if [ "$MANAGED_TICKS" != 1 ]; then
+      pr="$(open_pr_for "$n" || true)"
+    fi
     if [ -n "$pr" ]; then
       # FYI-shaped (docs/talking-to-the-owner.md): nothing is asked of the owner; the PR is
       # the thing to look at, so it is the link, and no log path sits above the fold.
       $WATCHER_GH issue comment "$n" --body "🤖 FYI: PR #${pr%% *} is up for this card, but the run ended before merging it. I released the card; the next poll picks it up and merges once the checks are green.
 - PR: ${pr#* }
 - Exit: ${rc}/${subtype} after ${elapsed_min} min
-- Agent quota used: ~\$${total_cost:-0} equivalent (subscription — not billed)${details_block}" \
+- ${usage_note}${details_block}" \
         || log "sweeper comment failed for #$n"
       # No Discord post: nothing is broken — the work is done and the next poll merges it.
       # A second exit like this one parks the card, and the park is what alerts.
@@ -1334,7 +1509,7 @@ $transcript_note
       $WATCHER_GH issue comment "$n" --body "🤖 FYI: the run ended without finishing this card. I released it; the next poll may retry once.
 - Exit: ${rc}/${subtype} after ${elapsed_min} min
 - ${denials:-0} permission denials
-- Agent quota used: ~\$${total_cost:-0} equivalent (subscription — not billed)
+- ${usage_note}
 - Log: $(basename "$json")${details_block}" \
         || log "sweeper comment failed for #$n"
       # Discord, if configured (board.py notify is a no-op otherwise). A retry is not an
@@ -1361,7 +1536,11 @@ $transcript_note
       log "tick #$n succeeded and left In progress: attempts/$n reset"
     fi
   else
+    if [ "$MANAGED_TICKS" = 1 ]; then
+      attempts="$(managed_execution attempt "$execution_generation")" || return 75
+    else
     attempts="$(bump_attempts "$n")"
+    fi
     if [ "$attempts" -ge 2 ] && [ "$is_in_progress" = yes ]; then
       park_stuck "$n" "The run ended with the card still In progress (log: $(basename "$json"))." "$transcript"
     fi
@@ -1381,7 +1560,11 @@ $transcript_note
     fi
   fi
 
+  if [ "$MANAGED_TICKS" = 1 ]; then
+    managed_execution reconcile "$execution_generation" >/dev/null || return 75
+  else
   rm -f "$CURRENTFILE"
+  fi
 
   [ "$subtype" = "success" ]
 }
@@ -1815,7 +1998,14 @@ tick_once() {
 
   # Every poll, before anything else — see reconcile_stale_current's own comment for why
   # this can no longer be a one-shot call made only at process start.
-  reconcile_stale_current
+  if [ "$MANAGED_TICKS" = 1 ]; then
+    local reconciliation_rc=0
+    reconcile_managed_execution || reconciliation_rc=$?
+    [ "$reconciliation_rc" = 0 ] || return "$reconciliation_rc"
+    if [ "$MANAGED_RECOVERY_HANDLED" = 1 ]; then return "$MANAGED_RECOVERY_RC"; fi
+  else
+    reconcile_stale_current
+  fi
 
   if [ -f "$PAUSEFILE" ]; then
     log "paused ($PAUSEFILE present); idling"
@@ -1882,11 +2072,10 @@ tick_once() {
   fi
 
   launch_tick "$ISSUE" "$WT_DIR"
-  if handle_exit "$ISSUE" "$RESULT_JSON" "$RESULT_RC"; then
-    return 0
-  else
-    return 1
-  fi
+  local exit_rc=0
+  handle_exit "$ISSUE" "$RESULT_JSON" "$RESULT_RC" || exit_rc=$?
+  if [ "$MANAGED_TICKS" = 1 ] && [ "$exit_rc" = 75 ]; then return 75; fi
+  if [ "$exit_rc" = 0 ]; then return 0; else return 1; fi
 }
 
 run_daemon() {
@@ -1916,6 +2105,35 @@ run_daemon() {
 
 main() {
   parse_args "$@"
+  if [ "$RECOVER_SYSTEMD_SET" = 1 ]; then
+    if [ "$MANAGED_TICKS" != 1 ] || [ "$ONCE" != 1 ] || [ "$DRY_RUN" = 1 ]; then
+      echo "spawn.sh: --recover-systemd requires managed --once and cannot be a dry-run" >&2
+      return 78
+    fi
+    case "$RECOVER_SYSTEMD" in
+      *[!0-9a-f]*|'') echo "spawn.sh: invalid recovery generation" >&2; return 78 ;; esac
+    [ "${#RECOVER_SYSTEMD}" = 32 ] || { echo "spawn.sh: invalid recovery generation" >&2; return 78; }
+  fi
+  if [ "$MANAGED_TICKS" = 1 ] && [ "$ONCE" != 1 ] && [ "$DRY_RUN" != 1 ]; then
+    echo "spawn.sh: managed tick qualification requires --once; unattended deployment is not qualified" >&2
+    return 78
+  fi
+  if [ "$MANAGED_TICKS" = 1 ]; then
+    case "${WATCHER_CODEX_SANDBOX:-workspace-write}" in
+      workspace-write|read-only) ;;
+      *) echo "spawn.sh: managed ticks forbid broad Codex sandbox access" >&2; return 78 ;;
+    esac
+    # The owning adapter must end its own builder/review loop before the outer
+    # helper expires. Otherwise the helper can kill the adapter during nested
+    # cleanup and retain an uncertain outcome instead of its terminal receipt.
+    if ! MANAGED_SESSION_SECONDS="$(python3 -c 'import math,sys
+turns,budget,seconds=map(float,sys.argv[1:]); assert turns==0 and budget==0 and math.isfinite(seconds) and 11<=seconds<=1800
+print(format(seconds-10,".9g"))' \
+      "$TICK_MAX_TURNS" "$TICK_MAX_BUDGET_USD" "${WATCHER_TICK_TIMEOUT_SEC:-$(( TICK_TIMEOUT * 60 ))}")"; then
+      echo "spawn.sh: managed Codex ticks require zero Claude caps and a finite 11-1800s deadline with cleanup margin" >&2
+      return 78
+    fi
+  fi
   mkdir -p "$WATCHER_STATE/attempts" "$WATCHER_STATE/parked" "$WATCHER_STATE/parked-ok" "$WATCHER_STATE/waiting" "$WATCHER_LOGS"
 
   if [ "$DRY_RUN" = 1 ]; then
@@ -1929,6 +2147,11 @@ main() {
     record_release
     # No standalone reconcile_stale_current call here either — tick_once's own top-of-poll
     # call covers this single iteration too.
+    if [ "$RECOVER_SYSTEMD_SET" = 1 ]; then
+      local recovery_rc=0
+      recover_managed_systemd "$RECOVER_SYSTEMD" || recovery_rc=$?
+      exit "$recovery_rc"
+    fi
     local rc=0
     tick_once || rc=$?
     exit "$rc"

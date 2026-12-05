@@ -22,6 +22,7 @@ set -uo pipefail
 # this lane's own environment fails those cases on a correct tree, the same shape as #34.
 # SLACK_WEBHOOK_URL and SLACK_MENTION (card #159) join for the identical reason: spawn.sh
 # exports both the same way.
+unset WATCHER_MANAGED_TICKS WATCHER_CODEX_REVIEW_BRIDGE WATCHER_CODEX_SANDBOX
 unset GH_REPO BOARD_OWNER BOARD_NUMBER WATCHER_HOME WATCHER_PROJECT LANE_AGENTS LANE_COMMAND LANE_WORKDIR READY_PULL WIP_MAX OWNER_LOGIN DISCORD_WEBHOOK_URL DISCORD_MENTION SLACK_WEBHOOK_URL SLACK_MENTION
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -174,6 +175,13 @@ json.dump(d, open(path, "w"))
 ' "$BOARD_SHOW_FILE" 2>/dev/null || true
     fi
     ;;
+  unclaim)
+    if [ "${BOARD_UNCLAIM_MODE:-}" = fail ]; then exit 1; fi
+    if [ "${BOARD_UNCLAIM_MODE:-}" = clear ]; then
+      python3 -c 'import json,sys
+p=sys.argv[1]; d=json.load(open(p)); d["labels"]=[x for x in d["labels"] if x!="in-flight"]; json.dump(d,open(p,"w"))' "$BOARD_SHOW_FILE"
+    fi
+    ;;
   sweep-stages)
     if [ "${BOARD_SWEEP_FAIL:-0}" = 1 ]; then echo "board.py: transient API error" >&2; exit 1; fi
     cat "${BOARD_SWEEP_FILE:-/dev/null}"
@@ -276,8 +284,13 @@ TERMSCRIPT
     sleep "$CLAUDE_TICK_SLEEP"
   fi
 fi
+if [ "${CLAUDE_PROVIDER:-}" = codex ]; then
+  python3 -c 'import json,sys
+print(json.dumps(dict(type="result",provider="codex",session_id="fixture-codex-"+sys.argv[3],subtype=sys.argv[1],is_error=int(sys.argv[2])!=0)))' "${CLAUDE_SUBTYPE:-success}" "${CLAUDE_RC:-0}" "$$"
+else
 printf '{"subtype":"%s","total_cost_usd":%s,"num_turns":%s,"permission_denials":%s}\n' \
   "${CLAUDE_SUBTYPE:-success}" "${CLAUDE_COST:-0.01}" "${CLAUDE_TURNS:-1}" "${CLAUDE_DENIALS:-0}"
+fi
 exit "${CLAUDE_RC:-0}"
 STUB
 chmod +x "$BIN/claude"
@@ -460,6 +473,7 @@ run() {
   BOARD_MOVE_FAIL_COUNT="${BOARD_MOVE_FAIL_COUNT:-}" BOARD_MOVE_COUNTER_FILE="${BOARD_MOVE_COUNTER_FILE:-}" \
   BOARD_SHOW_FAIL_COUNT="${BOARD_SHOW_FAIL_COUNT:-}" BOARD_SHOW_COUNTER_FILE="${BOARD_SHOW_COUNTER_FILE:-}" \
   BOARD_SHOW_WARN="${BOARD_SHOW_WARN:-0}" \
+  CLAUDE_PROVIDER="${CLAUDE_PROVIDER:-}" BOARD_UNCLAIM_MODE="${BOARD_UNCLAIM_MODE:-}" \
   CLAUDE_SUBTYPE="${CLAUDE_SUBTYPE:-success}" CLAUDE_RC="${CLAUDE_RC:-0}" \
   CLAUDE_COST="${CLAUDE_COST:-0.01}" CLAUDE_TURNS="${CLAUDE_TURNS:-1}" CLAUDE_DENIALS="${CLAUDE_DENIALS:-0}" \
   CLAUDE_TICK_SLEEP="${CLAUDE_TICK_SLEEP:-}" CLAUDE_BG_SLEEP_MARKER="${CLAUDE_BG_SLEEP_MARKER:-}" \
@@ -610,6 +624,36 @@ else
   flunk "unexpected board.py notify for a run that left its PR open" "$(grep 'board.py notify' "$TESTLOG")"
 fi
 [ "$(cat "$STATE/attempts/31" 2>/dev/null)" = 1 ] && pass "attempts/31 = 1: still one of the two tries (a second such exit parks it)" || flunk "attempts/31" "$(cat "$STATE/attempts/31" 2>/dev/null)"
+
+# Actual sweeper comments must preserve provider semantics for unknown usage.
+echo "3b usage. Codex, missing legacy quota and invalid numeric receipts"
+for cost_case in codex-null legacy-null legacy-invalid legacy-nan legacy-negative legacy-large legacy-bool legacy-infinity; do
+  fresh_state
+  board_list $'39\tP1\tbuilder\t-\tUsage receipt fixture'
+  board_show '{"number":39,"state":"OPEN","status":"In progress","labels":["in-flight"]}'
+  CLAUDE_PROVIDER= CLAUDE_COST=null CLAUDE_SUBTYPE=error_during_execution CLAUDE_RC=1
+  case "$cost_case" in
+    codex-null) CLAUDE_PROVIDER=codex; expected_usage="Codex via ChatGPT; cost unavailable" ;;
+    legacy-null) expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-invalid) CLAUDE_COST='"invalid"'; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-nan) CLAUDE_COST=NaN; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-negative) CLAUDE_COST=-1; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-large) CLAUDE_COST="$(python3 -c 'print(10**400)')"; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-bool) CLAUDE_COST=true; expected_usage="Agent usage unavailable; cost unavailable" ;;
+    legacy-infinity) CLAUDE_COST=Infinity; expected_usage="Agent usage unavailable; cost unavailable" ;;
+  esac
+  run --once >/dev/null 2>"$TMP/usage-$cost_case.err"; RC=$?
+  comment_line="$(grep 'gh issue comment 39' "$TESTLOG" || true)"
+  if [ "$RC" != 0 ] && printf '%s' "$comment_line" | grep -Fq "$expected_usage" \
+     && ! printf '%s' "$comment_line" | grep -Eq 'quota used|equivalent|not billed'; then
+    pass "$cost_case sweeper comment reports unavailable usage without a fabricated dollar equivalent"
+  else
+    flunk "$cost_case sweeper usage" "rc=$RC $comment_line"
+  fi
+  [ "$(cat "$STATE/attempts/39" 2>/dev/null)" = 1 ] && pass "$cost_case still counts exactly one failed execution" || flunk "$cost_case failure accounting"
+done
+unset CLAUDE_PROVIDER
+CLAUDE_COST=0.01 CLAUDE_SUBTYPE=success CLAUDE_RC=0
 
 echo "3c. …but a PR whose Closes line names ANOTHER card is not this card's → the plain died wording"
 fresh_state
@@ -2331,6 +2375,278 @@ if [ "$header_vars" != "$scratch_example_vars" ]; then
 else
   flunk "the check missed a var added only to example.env.txt"
 fi
+
+# ============================================================================
+echo "Managed Codex terminal outcomes: deferral, remote uncertainty and exact generation"
+# A trusted temporary release supplies the fixed adapter stub. The spawner itself
+# is byte-identical to the candidate, and a caller-selected legacy binary is ignored.
+MANAGED_RELEASE="$TMP/managed-release"
+mkdir -p "$MANAGED_RELEASE/bin"
+for managed_source in spawn.sh managed_tick.py managed_systemd.py codex_review_supervisor.py codex_review_request.py codex_review_git.py; do
+  cp "$HERE/$managed_source" "$MANAGED_RELEASE/bin/$managed_source"
+done
+cp "$BIN/claude" "$MANAGED_RELEASE/bin/codex-runner.py"
+chmod +x "$MANAGED_RELEASE/bin/codex-runner.py"
+managed_run() {
+  local SPAWN="$MANAGED_RELEASE/bin/spawn.sh"
+  WATCHER_HOME="$MANAGED_RELEASE" WATCHER_MANAGED_TICKS=1 WATCHER_CODEX_REVIEW_BRIDGE=1 TICK_MAX_TURNS=0 TICK_MAX_BUDGET_USD=0 \
+  WATCHER_TICK_TIMEOUT_SEC="${MANAGED_TIMEOUT_SEC:-15}" CLAUDE_PROVIDER=codex run "$@"
+}
+managed_fixture() {
+  fresh_state
+  board_list "$1"$'\tP1\tbuilder\t-\tManaged fixture'
+  board_show "{\"number\":$1,\"state\":\"OPEN\",\"status\":\"In progress\",\"labels\":[\"in-flight\"]}"
+  CLAUDE_SUBTYPE=resource_deferred CLAUDE_RC=75 BOARD_SHOW_FAIL=0 BOARD_UNCLAIM_MODE=clear
+}
+managed_fixture 941
+mkdir -p "$STATE/attempts"; echo 1 > "$STATE/attempts/941"
+managed_run --once >/dev/null 2>"$TMP/managed941.err"; RC=$?
+[ "$RC" = 75 ] && pass "managed resource deferral returns75" || flunk "managed deferral rc" "$RC $(cat "$TMP/managed941.err")"
+[ "$(cat "$STATE/attempts/941")" = 1 ] && pass "deferral preserves existing failure budget" || flunk "deferral consumed/reset failure budget"
+if [ ! -f "$STATE/current" ] && not_grepped "board.py notify" && not_grepped "Stuck - Needs help"; then pass "confirmed deferral release has no failure alert or Stuck move"; else flunk "deferral release/notification" "$(cat "$TESTLOG")"; fi
+if not_grepped "worktree.sh remove"; then pass "deferral preserves unfinished worktree"; else flunk "deferral removed work"; fi
+
+managed_fixture 942
+BOARD_SHOW_FAIL=1
+managed_run --once >/dev/null 2>"$TMP/managed942.err"; RC=$?
+[ "$RC" = 75 ] && [ "$(cat "$STATE/current" 2>/dev/null)" = 942 ] && [ ! -f "$STATE/attempts/942" ] && pass "board outage retains deferred execution/current without an attempt" || flunk "deferred outage handling" "rc=$RC $(cat "$TMP/managed942.err")"
+before="$(grep -c 'claude -p /watch 942 ' "$TESTLOG" || true)"
+BOARD_SHOW_FAIL=0
+managed_run --once >/dev/null 2>"$TMP/managed942-recover.err"; RC=$?
+after="$(grep -c 'claude -p /watch 942 ' "$TESTLOG" || true)"
+if [ "$RC" = 75 ] && [ "$before" = 1 ] && [ "$after" = 1 ] && [ ! -f "$STATE/current" ] && [ ! -f "$STATE/attempts/942" ]; then pass "restart recovers known deferral without replaying the worker or counting failure"; else flunk "deferral restart recovery" "rc=$RC calls=$before/$after $(cat "$TMP/managed942-recover.err")"; fi
+
+managed_fixture 943
+BOARD_UNCLAIM_MODE=lie
+managed_run --once >/dev/null 2>"$TMP/managed943.err"; RC=$?
+[ "$RC" = 75 ] && [ -f "$STATE/current" ] && [ ! -f "$STATE/attempts/943" ] && pass "successful unclaim response with unchanged board does not transfer ownership" || flunk "unclaim must read back" "$(cat "$TMP/managed943.err")"
+BOARD_UNCLAIM_MODE=clear
+managed_run --once >/dev/null 2>"$TMP/managed943-recover.err"; RC=$?
+[ ! -f "$STATE/current" ] && [ "$(grep -c 'claude -p /watch 943 ' "$TESTLOG" || true)" = 1 ] && pass "later verified release reconciles only bookkeeping" || flunk "unclaim recovery repeated work"
+
+managed_fixture 944
+managed_run --once >/dev/null 2>&1
+old_generation="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["generation"])' "$STATE/execution/current.json")"
+board_show '{"number":944,"state":"OPEN","status":"In progress","labels":["in-flight"]}'
+CLAUDE_SUBTYPE=error_during_execution CLAUDE_RC=1
+managed_run --once >/dev/null 2>"$TMP/managed944-failure.err"; RC=$?
+[ "$RC" = 1 ] && [ "$(cat "$STATE/attempts/944" 2>/dev/null)" = 1 ] && pass "old deferral cannot waive a later real failure on the same card" || flunk "stale deferral waived failure" "rc=$RC $(cat "$TMP/managed944-failure.err")"
+python3 "$HERE/managed_tick.py" --state "$STATE" reconcile "$old_generation" >/dev/null 2>&1; RC=$?
+[ "$RC" = 75 ] && pass "late old-generation reconciliation is rejected" || flunk "old generation accepted"
+
+managed_fixture 945
+python3 - "$HERE" "$STATE" "$LOGS/unresolved.json" <<'PYUNKNOWN'
+import sys
+sys.path.insert(0,sys.argv[1]);from managed_tick import Ledger
+l=Ledger(sys.argv[2]); r=l.begin('945',sys.argv[3]);r.update(parent_pid=999999999,observed_at='1900-01-01T00:00:00Z');l.save(r)
+PYUNKNOWN
+managed_run --once >/dev/null 2>"$TMP/managed945.err"; RC=$?
+if [ "$RC" = 75 ] && not_grepped "claude " && not_grepped "board.py unclaim" && [ -f "$STATE/current" ]; then pass "missing/old owner metadata never expires unresolved ownership or starts another worker"; else flunk "unresolved ownership bypass" "$(cat "$TESTLOG") $(cat "$TMP/managed945.err")"; fi
+
+managed_fixture 946
+CLAUDE_SUBTYPE=error_during_execution CLAUDE_RC=1 BOARD_SHOW_FAIL=1
+managed_run --once >/dev/null 2>"$TMP/managed946.err"; RC=$?
+[ "$RC" = 75 ] && [ -f "$STATE/current" ] && [ ! -f "$STATE/attempts/946" ] && pass "failed worker result persists before board outage bookkeeping" || flunk "terminal outcome lost at board outage" "$(cat "$TMP/managed946.err")"
+BOARD_SHOW_FAIL=0
+managed_run --once >/dev/null 2>"$TMP/managed946-recover.err"; RC=$?
+[ "$RC" = 1 ] && [ "$(cat "$STATE/attempts/946" 2>/dev/null)" = 1 ] && [ "$(grep -c 'claude -p /watch 946 ' "$TESTLOG" || true)" = 1 ] && pass "known failed exit recovery counts once and never replays production" || flunk "failed exit restart" "$(cat "$TMP/managed946-recover.err")"
+
+managed_fixture 947
+OUT="$(managed_run --dry-run 2>"$TMP/managed947.err")"; RC=$?
+if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q 'managed_tick.py' && printf '%s' "$OUT" | grep -q -- '--session-seconds 5' && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "managed dry-run prints supervised command and earlier native deadline without ownership writes or model launch"; else flunk "managed dry-run" "$OUT $(cat "$TMP/managed947.err")"; fi
+managed_run >/dev/null 2>"$TMP/managed947-daemon.err"; RC=$?
+[ "$RC" = 78 ] && not_grepped "claude " && pass "unqualified managed daemon fails closed before any worker" || flunk "managed daemon enabled"
+SPAWN="$MANAGED_RELEASE/bin/spawn.sh" WATCHER_HOME="$MANAGED_RELEASE" WATCHER_MANAGED_TICKS=1 WATCHER_CODEX_REVIEW_BRIDGE=1 TICK_MAX_TURNS=1 TICK_MAX_BUDGET_USD=0 WATCHER_TICK_TIMEOUT_SEC=15 run --once >/dev/null 2>"$TMP/managed947-caps.err"; RC=$?
+[ "$RC" = 78 ] && not_grepped "claude " && pass "nonzero Claude caps fail before managed worker admission" || flunk "unsupported caps launched worker"
+managed_fixture 948
+cat > "$TMP/unqualified-legacy" <<'BADCLI'
+#!/usr/bin/env bash
+touch "$UNQUALIFIED_MARKER"
+exit 99
+BADCLI
+chmod +x "$TMP/unqualified-legacy"
+UNQUALIFIED_MARKER="$STATE/broad-launched" WATCHER_CLAUDE_OVERRIDE="$TMP/unqualified-legacy" managed_run --once >/dev/null 2>"$TMP/managed948.err"; RC=$?
+if [ "$RC" = 75 ] && [ ! -f "$STATE/broad-launched" ] && grepped "real=$MANAGED_RELEASE/bin/codex-runner.py"; then pass "managed mode pins the installed adapter before launch and ignores an unqualified legacy CLI"; else flunk "unqualified backend selected" "rc=$RC $(cat "$TMP/managed948.err")"; fi
+
+# A real nested process observes the inner deadline and returns a terminal result
+# before the outer helper expires. Without --session-seconds the inner controller
+# waits longer than its owner; that reproduces uncertain ownership instead of a
+# recoverable failed tick. No native Codex or network is involved.
+managed_fixture 949
+cp "$MANAGED_RELEASE/bin/codex-runner.py" "$TMP/managed-adapter-original"
+cat > "$MANAGED_RELEASE/bin/codex-runner.py" <<'INNER_DEADLINE'
+#!/usr/bin/env python3
+import json,os,sys,time
+from codex_review_supervisor import _capture,ReviewError
+inner=float(sys.argv[sys.argv.index('--session-seconds')+1]) if '--session-seconds' in sys.argv else 30
+command=[sys.executable,'-c',"import os,time;from pathlib import Path;Path(os.environ['QUALIFY_DEADLINE_CHILD_PID']).write_text(str(os.getpid()));time.sleep(120)"]
+try:
+    _capture(command,os.getcwd(),dict(os.environ),time.monotonic()+inner)
+except ReviewError:
+    print(json.dumps(dict(type='result',provider='codex',session_id='controlled-inner-deadline',subtype='error_during_execution',is_error=True)))
+    sys.exit(1)
+raise SystemExit(99)
+INNER_DEADLINE
+chmod +x "$MANAGED_RELEASE/bin/codex-runner.py"
+QUALIFY_DEADLINE_CHILD_PID="$STATE/inner-child.pid" MANAGED_TIMEOUT_SEC=11 managed_run --once >/dev/null 2>"$TMP/managed949.err"; RC=$?
+phase="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json" 2>/dev/null)"
+if [ "$RC" = 1 ] && [ "$phase" = reconciled ] && [ "$(cat "$STATE/attempts/949" 2>/dev/null)" = 1 ]; then pass "inner native deadline yields a recoverable terminal failure before the outer owner expires"; else flunk "inner/outer deadline ordering" "rc=$RC phase=$phase $(cat "$TMP/managed949.err")"; fi
+child="$(cat "$STATE/inner-child.pid" 2>/dev/null)"
+if [ -n "$child" ] && ! kill -0 "$child" 2>/dev/null; then pass "inner deadline joins its actual owned child"; else flunk "inner deadline left a child or never exercised one"; fi
+cp "$TMP/managed-adapter-original" "$MANAGED_RELEASE/bin/codex-runner.py"
+chmod +x "$MANAGED_RELEASE/bin/codex-runner.py"
+
+managed_fixture 950
+MANAGED_TIMEOUT_SEC=10 managed_run --once >/dev/null 2>"$TMP/managed950.err"; RC=$?
+if [ "$RC" = 78 ] && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "a deadline without cleanup margin is refused before a managed worker"; else flunk "insufficient managed cleanup margin" "rc=$RC $(cat "$TMP/managed950.err")"; fi
+
+managed_fixture 951
+OUT="$(MANAGED_TIMEOUT_SEC=11.5 managed_run --dry-run 2>"$TMP/managed951.err")"; RC=$?
+if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q -- '--seconds 11.5' && printf '%s' "$OUT" | grep -q -- '--session-seconds 1.5' && [ ! -d "$STATE/execution" ] && not_grepped "claude "; then pass "fractional finite deadlines preserve the cleanup margin without starting work"; else flunk "fractional managed deadline" "$OUT $(cat "$TMP/managed951.err")"; fi
+# The durable recovery primitive has its manager-identity tests in test-managed-tick.py.
+# Here a deterministic ledger double lets the real spawner exercise the next layer:
+# explicit recovery, current remote-state readback, one attempt, and retry after a
+# board outage. It deliberately has no run action, so any backend launch fails red.
+managed_fixture 952
+generation=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mkdir -p "$STATE/execution" "$LOGS"
+python3 - "$STATE/execution/current.json" "$STATE/current" "$generation" "$LOGS/recovered-952.json" <<'PYRECOVERYSTATE'
+import json,sys
+record=dict(schema=1,generation=sys.argv[3],card='952',result=sys.argv[4],
+            phase='running',parent_pid=12345,queued_since='2026-12-03T00:00:00+00:00',
+            observed_at='2026-12-03T00:00:00+00:00')
+open(sys.argv[1],'w').write(json.dumps(record)+'\n')
+open(sys.argv[2],'w').write('952\n')
+PYRECOVERYSTATE
+cp "$MANAGED_RELEASE/bin/managed_tick.py" "$TMP/managed-tick-original"
+cat > "$MANAGED_RELEASE/bin/managed_tick.py" <<'RECOVERY_LEDGER'
+#!/usr/bin/env python3
+import hashlib,json,os,sys
+from pathlib import Path
+
+state=Path(sys.argv[sys.argv.index('--state')+1])
+action=sys.argv[sys.argv.index('--state')+2]
+args=sys.argv[sys.argv.index('--state')+3:]
+root=state/'execution'; path=root/'current.json'; current=state/'current'
+record=json.loads(path.read_text())
+
+def save():
+    path.write_text(json.dumps(record,sort_keys=True)+'\n')
+
+def emit(decision):
+    print(json.dumps(dict(decision=decision,**record)))
+
+if action == 'recover-systemd':
+    generation=args[0]
+    if generation != record['generation']:
+        raise SystemExit(75)
+    calls=root/'recovery-calls'
+    calls.write_text(str(int(calls.read_text())+1) if calls.exists() else '1')
+    if record['phase'] == 'running':
+        payload=dict(type='result',provider='systemd-supervisor',
+                     origin='supervisor-interruption',
+                     subtype='error_supervisor_interrupted',is_error=True,
+                     model_outcome='unknown',remote_outcome='unknown')
+        raw=(json.dumps(payload,sort_keys=True)+'\n').encode()
+        result=root/(generation+'.supervisor.json')
+        result.write_bytes(raw)
+        record.update(phase='terminal',rc=1,deferred=False,result=str(result),
+                      result_sha256=hashlib.sha256(raw).hexdigest())
+        save()
+    emit('reconciled' if record['phase']=='reconciled' else 'terminal')
+elif action == 'inspect':
+    if record['phase'] == 'terminal':
+        emit('terminal')
+    elif record['phase'] == 'reconciled':
+        emit('reconciled')
+    else:
+        raise SystemExit(75)
+elif action == 'attempt':
+    generation=args[0]
+    if generation != record['generation'] or record['phase'] != 'terminal':
+        raise SystemExit(75)
+    attempts=state/'attempts'; attempts.mkdir(exist_ok=True)
+    target=record.setdefault('attempt_target', int((attempts/record['card']).read_text())+1
+                             if (attempts/record['card']).exists() else 1)
+    (attempts/record['card']).write_text(str(target)+'\n')
+    save(); print(target)
+elif action == 'reconcile':
+    generation=args[0]
+    if generation != record['generation'] or record['phase'] not in ('terminal','reconciled'):
+        raise SystemExit(75)
+    record['phase']='reconciled'; save()
+    if current.exists(): current.unlink()
+    emit('reconciled')
+else:
+    raise SystemExit(99)
+RECOVERY_LEDGER
+chmod +x "$MANAGED_RELEASE/bin/managed_tick.py"
+
+BOARD_SHOW_FAIL=1
+managed_run --once --recover-systemd "$generation" >/dev/null 2>"$TMP/managed952-outage.err"; RC=$?
+if [ "$RC" = 75 ] && [ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json")" = terminal ] && [ ! -f "$STATE/attempts/952" ]; then
+  pass "explicit owner-death recovery retains terminal generation when remote state is unavailable"
+else
+  flunk "systemd recovery remote outage handling" "rc=$RC $(cat "$TMP/managed952-outage.err")"
+fi
+if not_grepped "claude -p /watch 952 " && not_grepped "board.py list"; then
+  pass "recovery-only invocation neither launches a worker nor polls for new work"
+else
+  flunk "recovery-only path started or polled for work" "$(cat "$TESTLOG")"
+fi
+
+BOARD_SHOW_FAIL=0
+GH_PR_LIST_FAIL=1
+mutation_before="$(grep -Ec 'board.py unclaim 952|gh issue comment 952|board.py notify 952' "$TESTLOG" || true)"
+managed_run --once --recover-systemd "$generation" >/dev/null 2>"$TMP/managed952-pr-outage.err"; RC=$?
+phase="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json")"
+mutation_after="$(grep -Ec 'board.py unclaim 952|gh issue comment 952|board.py notify 952' "$TESTLOG" || true)"
+if [ "$RC" = 75 ] && [ "$phase" = terminal ] && [ ! -f "$STATE/attempts/952" ] && [ "$mutation_before" = "$mutation_after" ]; then
+  pass "recovery defers before claim release or attempt when current PR state is unavailable"
+else
+  flunk "systemd recovery PR uncertainty handling" "rc=$RC phase=$phase mutations=$mutation_before/$mutation_after $(cat "$TMP/managed952-pr-outage.err")"
+fi
+
+GH_PR_LIST_FAIL=0
+managed_run --once --recover-systemd "$generation" >/dev/null 2>"$TMP/managed952-retry.err"; RC=$?
+phase="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["phase"])' "$STATE/execution/current.json")"
+if [ "$RC" = 1 ] && [ "$phase" = reconciled ] && [ "$(cat "$STATE/attempts/952" 2>/dev/null)" = 1 ] && [ "$(cat "$STATE/execution/recovery-calls")" = 3 ]; then
+  pass "recovery retry reads current remote state, counts the exact failure once and reconciles"
+else
+  flunk "systemd recovery retry/reconciliation" "rc=$RC phase=$phase $(cat "$TMP/managed952-retry.err")"
+fi
+if [ "$(grep -c 'claude -p /watch 952 ' "$TESTLOG" || true)" = 0 ]; then
+  pass "successful recovery reconciliation still starts no replacement worker"
+else
+  flunk "recovery retry launched production" "$(cat "$TESTLOG")"
+fi
+
+comment_line="$(grep 'gh issue comment 952' "$TESTLOG" || true)"
+if printf '%s' "$comment_line" | grep -Fq "Supervisor interruption; model usage and cost unknown" \
+   && ! printf '%s' "$comment_line" | grep -Eq 'Codex via|quota used|equivalent|not billed'; then
+  pass "recovered supervisor comment preserves unknown model outcome and unavailable cost"
+else
+  flunk "supervisor recovery usage wording" "$comment_line"
+fi
+
+managed_run --once --recover-systemd short >/dev/null 2>"$TMP/managed952-invalid.err"; RC=$?
+if [ "$RC" = 78 ] && [ "$(cat "$STATE/attempts/952" 2>/dev/null)" = 1 ]; then
+  pass "malformed recovery generation fails closed before touching reconciled state"
+else
+  flunk "malformed recovery generation accepted" "rc=$RC $(cat "$TMP/managed952-invalid.err")"
+fi
+log_before="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TESTLOG")"
+managed_run --once --recover-systemd "" >/dev/null 2>"$TMP/managed952-empty.err"; RC=$?
+log_after="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TESTLOG")"
+if [ "$RC" = 78 ] && [ "$log_before" = "$log_after" ] && [ "$(cat "$STATE/attempts/952" 2>/dev/null)" = 1 ]; then
+  pass "an explicitly empty recovery generation fails closed without polling or launching"
+else
+  flunk "empty recovery generation entered normal polling" "rc=$RC before=$log_before after=$log_after $(cat "$TMP/managed952-empty.err")"
+fi
+cp "$TMP/managed-tick-original" "$MANAGED_RELEASE/bin/managed_tick.py"
+
+unset CLAUDE_PROVIDER BOARD_UNCLAIM_MODE
+CLAUDE_SUBTYPE=success CLAUDE_RC=0 BOARD_SHOW_FAIL=0
 
 echo "$n cases, $( [ $fail = 0 ] && echo all passed || echo SOME FAILED )"
 exit $fail

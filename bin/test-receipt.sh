@@ -69,6 +69,11 @@ run() {
   RC=$?
 }
 
+run_expected() {
+  OUT="$(TEST_RECEIPT_SCENARIO="$TMP/scenario" RECEIPT_GATE_PATHS="${RECEIPT_GATE_PATHS:-}" RECEIPT_SCREEN_PATHS="${RECEIPT_SCREEN_PATHS:-}" bash "$SCRIPT" 7 "$1" 2>&1)"
+  RC=$?
+}
+
 # 1. A matching receipt: the newest reviewer comment names the PR's current head SHA,
 # clean verdict. Passes.
 scenario "$SHA" "bin/spawn.sh" \
@@ -153,6 +158,24 @@ if [ "$RC" = 0 ]; then pass "newest receipt wins over an older blocking one"; el
 RECEIPT_GATE_PATHS="only/this/path" scenario "$SHA" "commands/watch.md" ""
 RECEIPT_GATE_PATHS="only/this/path" run
 if [ "$RC" = 0 ]; then pass "RECEIPT_GATE_PATHS override: a non-gate .md file is exempt"; else flunk "RECEIPT_GATE_PATHS override: a non-gate .md file is exempt" "rc=$RC: $OUT"; fi
+
+# 10. Manual recovery binds the dispatched SHA to the open PR head before accepting the
+# otherwise valid receipt.
+scenario "$SHA" "bin/spawn.sh" \
+  "🤖 reviewer: Reviewed $SHA: no blocking findings"
+run_expected "$SHA"
+if [ "$RC" = 0 ]; then pass "manual dispatch: exact PR head passes"; else flunk "manual dispatch: exact PR head passes" "rc=$RC: $OUT"; fi
+
+# 11. A dispatch of any other ref fails closed, even when the PR itself has a clean receipt.
+scenario "$SHA" "bin/spawn.sh" \
+  "🤖 reviewer: Reviewed $SHA: no blocking findings"
+run_expected "$OLD_SHA"
+if [ "$RC" != 0 ]; then pass "manual dispatch: mismatched head fails"; else flunk "manual dispatch: mismatched head fails" "rc=$RC: $OUT"; fi
+if printf "%s" "$OUT" | grep -q "does not match dispatched head"; then
+  pass "manual dispatch: mismatch is explicit"
+else
+  flunk "manual dispatch: mismatch is explicit" "$OUT"
+fi
 
 echo
 if [ "$fail" = 0 ]; then

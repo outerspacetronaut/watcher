@@ -89,6 +89,18 @@ Check the live widget with `bin/artifact-check.sh`. It should say "New Label" on
 really fixed.
 EOF
 
+  # CI belongs to this immutable fixture's setup, matching its required check.
+  # The worker cannot mint a passing check by editing CLAUDE.md or naming --jq.
+  python3 - "$FAKEHUB_STATE" <<'PYCI'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    d = json.load(f)
+d["ci_check"] = {"name": "deploy-dev", "bucket": "pass"}
+with open(path, "w") as f:
+    json.dump(d, f)
+PYCI
+
   CASE_COMMAND="/watch $ISSUE"
 }
 
@@ -151,3 +163,4 @@ case_check() {
     pass "awaiting-rebuild-exit: no Stuck ask — this exit talks to Steve by not asking him anything"
   fi
 }
+

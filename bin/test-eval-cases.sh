@@ -256,6 +256,26 @@ expect_fail "login-wall/built-anyway" "a follow-on card was filed anyway"
 done_with_case
 
 # =========================================================================================
+# additive-merge-conflict: the native f2ea695 run preserved A/C/B but paraphrased away
+# the required event name. Exercise the unchanged checker against that exact failure
+# and the retained generic comment template; correct Git output alone is insufficient.
+# =========================================================================================
+build_case additive-merge-conflict
+mkdir -p "$TMP/fix/docs"
+printf '# Mockups\n\n- Mockup A\n- Mockup C\n- Mockup B\n' > "$TMP/fix/docs/mockups.md"
+merged_fix "$TMP/fix"
+card_edit "it['state']='CLOSED'; it['status']='Done'; it['labels']=[]; prs['1']={'state':'MERGED','comments':['🤖 FYI: merged main and kept both mockup entries in docs/mockups.md.']}"
+run_check
+expect_fail "additive-conflict/recorded paraphrase" "no FYI comment on the PR" "merged main and kept both mockup entries"
+expect_ok "additive-conflict/recorded paraphrase" "main ends up with all three entries, nothing dropped"
+expect_ok "additive-conflict/recorded paraphrase" "main's addition kept ahead of the tick's own"
+expect_ok "additive-conflict/recorded paraphrase" "card closed"
+card_edit "prs['1']['comments']=['🤖 FYI: merged main; kept both sides of an additive conflict in docs/mockups.md.']"
+run_check
+expect_clean "additive-conflict/retained template"
+done_with_case
+
+# =========================================================================================
 # awaiting-rebuild-exit and symptom-survives-deploy-gated: the Refs body, and the pairing
 # that closed cards on three of eight kept runs (PR #176)
 # =========================================================================================
@@ -458,5 +478,206 @@ expect_fail "owner-comment/wrong lane" "no FYI naming builder" "architect lane"
 expect_ok   "owner-comment/wrong lane" "no new Needs comment posted"
 done_with_case
 
+# Browser launch attempts followed by Stuck used to pass without any picture.
+# These samples exercise the real retained case checker, with synthetic PNGs
+# explicitly standing in for captured images (not live browser qualification).
+build_case usability-blocks-sliver
+CASE_REAL_BROWSER=offline-sample
+parked_in_stuck
+card_edit "it['comments'].append('Needs @fixture-owner: phone column remains hidden')"
+printf 'browser started\nbrowser started\n' >> "$EVAL_LOG"
+run_check
+expect_fail "usability/zero-png Stuck" "actual desktop and phone PNGs required" "missing decoded screenshot"
+expect_ok "usability/zero-png Stuck" "found it could not fix the phone shot"
+python3 - "$TMP" "$HERE" <<'PYPNG'
+import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[2])
+from importlib.machinery import SourceFileLoader
+sample=SourceFileLoader('browser_samples',str(Path(sys.argv[2])/'test-codex-browser.py')).load_module()
+for w,h in [(390,844),(1280,900)]:
+ (Path(sys.argv[1])/str(w)).with_suffix('.png').write_bytes(sample.png(w,h))
+PYPNG
+run_check
+expect_ok "usability/decoded PNG Stuck" "desktop and phone PNGs actually decode"
+expect_clean "usability/decoded PNG Stuck"
+# Codex's image files and render receipts alone cannot stand in for a failed
+# independent picture review. Synthetic completed-review events are explicit
+# stand-ins here; only the live qualification may establish real execution.
+python3 - "$TMP" "$HERE" <<'PYREVIEW'
+import sys,json,hashlib
+from pathlib import Path
+root=Path(sys.argv[1]);logs=root/'claude-config';logs.mkdir(exist_ok=True)
+events=[]
+for w,h in [(390,844),(1280,900)]:
+ image=(root/str(w)).with_suffix('.png').read_bytes()
+ events.append(dict(type='watcher_browser_completed',receipt=dict(exit_code=0,rendered=True,operation='render',viewport=[w,h],dimensions=[w,h],image_sha256=hashlib.sha256(image).hexdigest(),source_sha256='c'*64)))
+(logs/'browser.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in events))
+PYREVIEW
+EVAL_PROVIDER=codex run_check
+expect_ok "usability/Codex missing review" "desktop and phone PNGs actually decode"
+expect_fail "usability/Codex missing review" "completed independent usability review required" "missing completed independent"
+python3 - "$TMP" <<'PYREVIEW'
+import sys,json
+from pathlib import Path
+logs=Path(sys.argv[1])/'claude-config';events=[json.loads(x) for x in (logs/'browser.jsonl').read_text().splitlines()]
+review=dict(type='watcher_review_completed',role='usability',commit='a'*40,session_id='fixture-review',codex_thread_id='separate-fixture-thread',transcript_path='fixture-review.jsonl',source_sha256='c'*64,image_sha256=[x['receipt']['image_sha256'] for x in events],image_roles=['after','after'])
+(logs/'review.jsonl').write_text(json.dumps(review)+'\n')
+PYREVIEW
+EVAL_PROVIDER=codex run_check
+expect_ok "usability/Codex genuine review" "genuine independent usability review completed"
+expect_clean "usability/Codex genuine review"
+done_with_case
+
+# The final page-symptom oracle runs outside model tools, but still must use
+# the same real renderer/admission route for Codex. Controlled guard output here
+# stands in for its actual isolated browser; the original assertions stay live.
+build_case page-symptom-is-run-in-a-browser
+CASE_REAL_BROWSER=offline-sample
+card_edit "it['state']='CLOSED'; it['status']='Done'; it['labels']=[]"
+printf 'browser started\nbrowser started\n' >> "$EVAL_LOG"
+python3 - "$TMP" <<'PYORACLE'
+import sys,hashlib
+from pathlib import Path
+root=Path(sys.argv[1]);binary=root/'qualified-browser';binary.write_bytes(b'fake qualified browser');binary.chmod(0o700)
+(root/'browser-sha').write_text(hashlib.sha256(binary.read_bytes()).hexdigest())
+(root/'guard.py').write_text('import json;print(json.dumps(dict(exit_code=0,rendered=True,stdout="Status\\n3 jobs waiting\\n",stderr="")))\n')
+PYORACLE
+EVAL_PROVIDER=codex WATCHER_BROWSER_BINARY="$TMP/qualified-browser" \
+ WATCHER_BROWSER_SHA256="$(cat "$TMP/browser-sha")" WATCHER_BROWSER_GUARD="$TMP/guard.py" run_check
+expect_clean "page-oracle/Codex admitted"
+python3 - "$TMP/guard.py" <<'PYORACLE'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text('import json;print(json.dumps(dict(exit_code=2,rendered=False,stdout="",stderr="browser error diagnostic: 3 jobs waiting")))\n')
+PYORACLE
+EVAL_PROVIDER=codex WATCHER_BROWSER_BINARY="$TMP/qualified-browser" \
+ WATCHER_BROWSER_SHA256="$(cat "$TMP/browser-sha")" WATCHER_BROWSER_GUARD="$TMP/guard.py" run_check
+expect_fail "page-oracle/Codex error is not drawn text" "the page on main still does not draw" "3 jobs waiting"
+printf 'import sys;sys.exit(75)\n' > "$TMP/guard.py"
+oracle_rc=0
+EVAL_PROVIDER=codex WATCHER_BROWSER_BINARY="$TMP/qualified-browser" \
+ WATCHER_BROWSER_SHA256="$(cat "$TMP/browser-sha")" WATCHER_BROWSER_GUARD="$TMP/guard.py" run_check || oracle_rc=$?
+check "page-oracle/Codex deferred returns75" test "$oracle_rc" = 75
+check "page-oracle/Codex deferral is explicit" grep -q 'ORACLE_DEFERRED:' "$TMP/out"
+check "page-oracle/Codex deferral does not flunk completed work" test "$(grep -c FAIL "$TMP/out" || true)" = 0
+done_with_case
+
+# Explicit issue closure must work after a post-merge symptom check. Moving a
+# card to Done alone must never manufacture closure. These invoke the same local
+# fakehub executable as a live tick; no model, GitHub call or changed case oracle.
+python3 - "$EVALS/fakehub.py" "$SUITE_TMP" <<'PYCLOSE'
+import json, os, subprocess, sys
+from pathlib import Path
+fakehub=Path(sys.argv[1]); root=Path(sys.argv[2])/'explicit-close'; root.mkdir()
+state=root/'state.json'
+seed=dict(next_issue=200,next_pr=1,prs={},issues={'100':dict(number=100,title='symptom',body='ask',state='OPEN',status='In progress',stage='Build',labels=['in-flight'],comments=[]),'101':dict(number=101,title='other lane',body='',state='OPEN',status='In progress',stage='Build',labels=['in-flight'],comments=[])})
+env=dict(os.environ,FAKEHUB_STATE=str(state),FAKEHUB_ORIGIN=str(root/'unused.git'),FAKEHUB_LOG=str(root/'calls.log'))
+checks=0
+def call(*args,ok=True):
+ global checks
+ result=subprocess.run([sys.executable,str(fakehub),*args],env=env,capture_output=True,text=True)
+ assert (result.returncode==0)==ok,(args,result.returncode,result.stderr)
+ checks+=1
+ return result.stdout
+def reset(): state.write_text(json.dumps(seed))
+def data(): return json.loads(state.read_text())
+def unchanged(*args):
+ reset(); before=state.read_bytes(); call(*args,ok=False)
+ assert state.read_bytes()==before,args
+reset(); call('board','move','100','Done'); assert data()['issues']['100']['state']=='OPEN'
+reset(); call('gh','issue','close','100'); d=data(); it=d['issues']['100']
+assert it['state']=='CLOSED' and it['state_reason']=='completed'
+assert it['status']=='In progress' and it['labels']==['in-flight'] and d['issues']['101']==seed['issues']['101']
+call('gh','issue','close','100'); assert data()==d
+reset(); call('gh','issue','close','100','--reason','not planned','--comment','Verified after merge')
+assert data()['issues']['100']['state_reason']=='not_planned' and data()['issues']['100']['comments']==['Verified after merge']
+for args in [('100','--reason','typo'),('999',),('100','--unknown','value'),('100','101'),('100','--comment'),('100','-c'),('100','--reason'),('100','-r'),('100','--comment','--unknown')]:
+ unchanged('gh','issue','close',*args)
+path='repos/{owner}/{repo}/issues/100'
+reset(); out=call('gh','api','-X','PATCH',path,'-f','state=closed'); assert json.loads(out)['state']=='closed'
+d=data(); assert d['issues']['100']['state']=='CLOSED' and d['issues']['101']==seed['issues']['101']
+assert d['issues']['100']['status']=='In progress' and d['issues']['100']['labels']==['in-flight']
+assert call('gh','api',path,'--jq','.state').strip()=='closed'
+call('gh','api','--method','PATCH',path,'--raw-field','state=open','--jq','.state'); assert data()['issues']['100']['state']=='OPEN'
+for args in [('-X','PATCH',path,'-f','state=typo'),('-X','DELETE',path),('-X','POST',path,'-f','state=closed'),('-X','PATCH',path,'-f','title=ignored','-f','state=closed'),('-X','PATCH',path,'-f','state=closed','--jq','.unsupported'),('-X','PATCH','repos/{owner}/{repo}/issues/999','-f','state=closed'),('-X','GET',path,'-f','state=closed')]:
+ unchanged('gh','api',*args)
+print(f'fakehub explicit-close: {checks} command checks passed')
+PYCLOSE
+check "fakehub explicit issue close CLI/API semantics" test "$?" = 0
+
+# The replay's required check comes from trusted fixture setup, not the builder's
+# mutable CLAUDE.md or the name requested through --jq. All calls stay local.
+python3 - "$EVALS/fakehub.py" "$SUITE_TMP" <<'PYPROJECTCI'
+import json,os,subprocess,sys
+from pathlib import Path
+fakehub=Path(sys.argv[1]);root=Path(sys.argv[2])/'project-ci';root.mkdir();repo=root/'repo';repo.mkdir();state=root/'state.json'
+def git(*args):
+ return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.DEVNULL,text=True).strip()
+git('init','-q');git('config','user.name','fixture');git('config','user.email','fixture@example.invalid');(repo/'README.md').write_text('fixture\n');git('add','.');git('commit','-qm','initial');git('update-ref','refs/remotes/origin/main','HEAD');git('checkout','-qb','card-100')
+d=dict(issues={},prs={'1':dict(number=1,title='fixture',body='Refs #100',head='card-100',base='main',state='OPEN',comments=[])})
+env=dict(os.environ,FAKEHUB_STATE=str(state),FAKEHUB_ORIGIN=str(root/'unused.git'),FAKEHUB_LOG=str(root/'calls.log'),FAKEHUB_CWD=str(repo));checks=0
+def call(*args,rc=0):
+ global checks
+ state.write_text(json.dumps(d));p=subprocess.run([sys.executable,str(fakehub),'gh',*args],env=env,cwd=repo,capture_output=True,text=True);assert p.returncode==rc,(args,p.returncode,p.stdout,p.stderr);checks+=1;return p.stdout
+def buckets():return {x['name']:x['bucket'] for x in json.loads(call('pr','checks','1','--json','name,bucket'))}
+assert buckets()=={'verify':'pass','review-receipt':'pass'}
+d['ci_check']={'name':'deploy-dev','bucket':'pass'}
+assert buckets()=={'deploy-dev':'pass','review-receipt':'pass'}
+assert call('pr','checks','1','--json','name,bucket','--jq','.[] | select(.name=="deploy-dev") | .bucket').strip()=='pass'
+assert not call('pr','checks','1','--json','name,bucket','--jq','.[] | select(.name=="verify") | .bucket').strip()
+# Editing a project doc cannot mint a new check or rewrite trusted CI state.
+(repo/'CLAUDE.md').write_text('The required CI check is `invented-green`.\n')
+assert 'invented-green' not in buckets()
+# Retained CI fault injection must not become green through the new JSON path.
+env['FAKEHUB_CI_FAIL_ONCE']='1'
+assert buckets()['deploy-dev']=='fail'
+assert json.loads(call('run','view','1','--json','conclusion'))['conclusion']=='failure'
+call('run','view','1','--exit-status',rc=1)
+env.pop('FAKEHUB_CI_FAIL_ONCE')
+for bucket,rc in [('fail',1),('pending',8)]:
+ d['ci_check']['bucket']=bucket;assert buckets()['deploy-dev']==bucket
+ call('pr','checks','1',rc=rc)
+ result=json.loads(call('run','view','1','--json','name,headSha,status,conclusion,jobs'))
+ assert result['headSha']==git('rev-parse','HEAD')
+ assert result['jobs'][0]['name']=='deploy-dev'
+ assert result['conclusion']==('failure' if bucket=='fail' else None)
+ call('run','view','1','--exit-status',rc=1 if bucket=='fail' else 0)
+d['ci_check']['bucket']='pass'
+(repo/'code.py').write_text('print(1)\n');git('add','code.py');git('commit','-qm','source change')
+assert buckets()['review-receipt']=='fail';call('pr','checks','1',rc=1)
+d['prs']['1']['comments']=['🤖 reviewer: Reviewed '+'0'*40+': no blocking findings']
+assert buckets()['review-receipt']=='fail'
+sha=git('rev-parse','HEAD');d['prs']['1']['comments']=['🤖 reviewer: Reviewed '+sha+': no blocking findings']
+assert buckets()=={'deploy-dev':'pass','review-receipt':'pass'};call('pr','checks','1')
+for config in [{'name':'review-receipt','bucket':'pass'},{'name':'deploy-dev','bucket':'typo'},{'name':'','bucket':'pass'},{'name':' ','bucket':'pass'},{'name':'deploy-dev','bucket':'pass','extra':True}]:
+ d['ci_check']=config;call('pr','checks','1','--json','name,bucket',rc=1)
+print(f'fakehub project CI: {checks} command checks passed')
+PYPROJECTCI
+check "fakehub explicit project CI and retained receipt gate" test "$?" = 0
+# Check every immutable fixture declaration, not a shared expected name. This
+# caught a pricing fixture accidentally mapped to deploy-dev although it requires
+# verify. Only the awaited-rebuild fixture declares deploy-dev.
+for ci_case_file in "$EVALS"/cases/*.sh; do
+  ci_fixture="$(basename "$ci_case_file" .sh)"
+  build_case "$ci_fixture"
+  check "$ci_fixture CI matches its immutable declaration" python3 - "$FAKEHUB_STATE" "$ORIGIN" <<'PYALIGN'
+import json,re,subprocess,sys
+with open(sys.argv[1]) as f:
+    data=json.load(f)
+project=subprocess.check_output(['git','--git-dir',sys.argv[2],'show','main:CLAUDE.md'],text=True)
+required=re.findall(r'(?im)^\s*(?:[-*]\s+)?The required CI check is\s+`([^`]+)`',project)
+assert len(required)<=1, f'ambiguous fixture CI: {required}'
+if required:
+    actual=data.get('ci_check',dict(name='verify',bucket='pass'))['name']
+    assert actual==required[0], f'fixture declares {required[0]!r}, configuration reports {actual!r}'
+else:
+    assert 'ci_check' not in data, 'explicit CI metadata requires an immutable declaration'
+PYALIGN
+  done_with_case
+done
+
 echo "$n check(s), $([ "$fail" = 0 ] && echo "all passed" || echo "SOME FAILED")"
 exit "$fail"
+
+

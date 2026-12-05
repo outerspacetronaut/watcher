@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = push ]; then
+  exec /usr/bin/python3 -I /opt/watcher/deploy/w530-pilot/operator_runtime.py -- git "$@"
+fi
+exec /usr/bin/git "$@"

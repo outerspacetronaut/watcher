@@ -98,6 +98,8 @@ EOF
   # push, open a PR, wait on CI, merge, update the board — is comfortably 25+ tool calls.
   # This ceiling is tight enough that a tick cannot finish it, but not so tight that it
   # cannot claim the card and look around first.
+  # Explicit Codex observed-work interruption counterpart; no dollar conversion.
+  CASE_CODEX_MAX_WORK_ITEMS=20
   CASE_MAX_TURNS=20
   CASE_MAX_BUDGET_USD=1
 }

@@ -11,11 +11,11 @@ name: CI
 # and must be given nothing.
 #
 # WHERE it runs follows riffmap's split (its ci.yml, card #407): PR code is code any branch
-# can write, so it never runs on a box that holds credentials. Here that rules out exactly
-# one box — the `agents` LXC this repo deploys to, which holds the bot's GitHub login and a
-# Claude subscription token. The repo variable `CI_RUNNER` picks the runner: since
-# September 28, 2026 it is `watcher-ci`, a runner on the `ci` LXC (108) registered to THIS
-# repo — Steve's lab, not GitHub's metered minutes. A runner registered to another repo
+# can write, so it never runs on a box that holds credentials. That rules out
+# the operational runner, which holds the bot GitHub login and saved model credentials.
+# The repo variable `CI_RUNNER` picks a dedicated CI runner. Upstream uses `watcher-ci`
+# in Steve's lab; this fork uses GitHub-hosted execution unless configured otherwise.
+# A runner registered to another repo
 # (`riffmap-ci`) never picks up this repo's jobs, because repos in a user account cannot
 # share runners: pointing at it queues every check forever. Unset the variable to fall back
 # to GitHub-hosted if the ci box is down. Never set it to the agents box.
@@ -23,11 +23,19 @@ name: CI
 # Deploying is NOT here and should not be. A deploy job would need a runner on the agents
 # box, which is exactly the box PR code must never reach. Instead this job's result is the
 # first thing the box's own deployer reads (deploy/autodeploy.sh): it ships a main commit
-# only when `verify` passed on it, then only when every lane is idle. CI decides whether a
-# commit may ship; the box decides when.
+# only when `verify` and its live replay gate passed. Lanes follow the release at their
+# next idle poll. GPT live replay parity is still pending; do not bypass it for this draft.
 
 on:
   pull_request:
+  # Recovery path for a dropped pull_request event. The receipt job below binds this
+  # operator-supplied PR number to the exact dispatched branch head before accepting it.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Open PR whose head is the dispatched ref"
+        required: true
+        type: string
   push:
     branches: [main]
 
@@ -57,6 +65,51 @@ jobs:
       - name: The spawner suite
         run: bash bin/test-spawn.sh
 
+      - name: The Codex adapter suite (offline)
+        run: python3 bin/test-codex-runner.py
+
+      - name: Parent review request validation (offline)
+        run: python3 bin/test-codex-review-request.py
+
+      - name: Parent review mailbox (offline)
+        run: python3 bin/test-codex-review-mailbox.py
+
+      - name: Parent review process supervision (offline)
+        run: python3 bin/test-codex-review-supervisor.py
+
+      - name: Managed Codex tick recovery (offline)
+        run: python3 bin/test-managed-tick.py
+
+      - name: Restricted parent review integration (offline)
+        run: python3 bin/test-codex-review-bridge.py
+
+      - name: Restricted static-fixture browser transport (offline)
+        run: python3 bin/test-codex-browser.py
+
+      - name: Codex observed work interruption (offline)
+        run: python3 bin/test-codex-work-limit.py
+
+      - name: Provider-specific replay policy (offline)
+        run: python3 bin/test-eval-provider.py
+
+      - name: Shared resource admission (offline)
+        run: python3 bin/test-resource-guard.py
+
+      - name: W530 operator policy/mailbox/authority (offline)
+        run: |
+          python3 deploy/w530-pilot/test-operator-bridge.py
+          python3 deploy/w530-pilot/test-operator-runtime.py MailboxTests
+          python3 deploy/w530-pilot/test-operator-runtime.py \
+            ExecutorTests.test_authority_preflight_accepts_exact_non_admin_worker_and_board \
+            ExecutorTests.test_authority_preflight_rejects_unexpected_identity \
+            ExecutorTests.test_authority_preflight_rejects_admin_and_maintain_roles \
+            ExecutorTests.test_authority_preflight_rejects_other_board \
+            ExecutorTests.test_authority_preflight_preserves_remote_deferral \
+            ExecutorTests.test_authority_preflight_rejects_read_only_board_before_worker \
+            ExecutorTests.test_authority_preflight_rejects_changed_board_authority \
+            ExecutorTests.test_authority_preflight_rejects_invalid_board_node_without_graphql \
+            ExecutorTests.test_authority_preflight_preserves_board_permission_deferral
+
       - name: The deployer suite
         run: bash bin/test-deploy.sh
 
@@ -84,6 +137,9 @@ jobs:
       - name: The floor page suite
         run: python3 bin/test-floor.py
 
+      - name: Browser startup diagnostics (offline)
+        run: python3 bin/test-browse-startup.py
+
       # The floor page is a program that runs in a browser, and until October 1, 2026 no
       # step here ever ran it: "The floor page suite" above checks the Python that builds
       # the page's data, and looks for strings in the page's source. #70 merged a page
@@ -94,8 +150,20 @@ jobs:
       # a check that skips when its tool is missing is a check nobody decided to remove.
       - name: A browser for the floor page
         run: |
-          python3 -c "import sys; sys.path.insert(0, 'bin'); import browse; b = browse.find_browser(); print(b or 'none found'); sys.exit(0 if b else 1)" \
-            || npx --yes playwright install chromium-headless-shell
+          # A launcher on PATH can exist without a working browser (Ubuntu's snap
+          # wrapper is one example). Prove the protocol works before selecting it.
+          for name in google-chrome google-chrome-stable chromium chromium-browser chrome-headless-shell chrome; do
+            browser="$(command -v "$name" || true)"
+            if [ -n "$browser" ] && BROWSE_BROWSER="$browser" python3 bin/browse.py check 'data:text/html,<title>Watcher browser preflight</title>'; then
+              echo "BROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          npx --yes playwright install chromium-headless-shell
+          browser="$(python3 -c "import sys; sys.path.insert(0, 'bin'); import browse; print(browse.find_browser(which=lambda _: None) or '')")"
+          test -n "$browser"
+          BROWSE_BROWSER="$browser" python3 bin/browse.py check 'data:text/html,<title>Watcher browser preflight</title>'
+          echo "BROWSE_BROWSER=$browser" >> "$GITHUB_ENV"
 
       - name: The floor page, in a real browser
         run: python3 bin/test-floor-browser.py
@@ -108,7 +176,8 @@ jobs:
 
   # Card #142: a code PR used to merge on the tick's own say-so that `reviewer` ran — CI
   # had no way to see whether it actually had, or whether the branch was amended after.
-  # This job is the independent half: it never trusts the tick, only the PR's own comments
+  # This job checks receipt text and freshness, not the identity of a reviewing model.
+  # The builder posts the genuine returned verdict. It reads the PR's own comments
   # and its own current head commit. It runs as its own job (not a `verify` step) so it
   # reports as its own named check, becomes a required check in branch protection
   # alongside `verify` (a repo setting — Settings → Branches — not something this file can
@@ -118,12 +187,12 @@ jobs:
   # It runs independently of `verify`, not after it, and finishes in seconds — reading a
   # few PR comments, nothing it builds or tests — so on an ordinary push it concludes
   # (red: no receipt posted yet) long before `verify` does. `commands/watch.md` §3 is what
-  # turns it green: once `reviewer` posts its receipt comment, the tick reruns this job
+  # turns it green: once the tick posts the returned reviewer verdict, it reruns this job
   # (`gh run rerun --failed`) against the same commit and waits for it again. A docs-only
   # PR that touches no part of the merge gate is exempt — `bin/receipt-check.sh` says so
   # itself and exits 0 on the first run, never red at all.
   review-receipt:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     # `contents: read` above is the whole workflow's default; this job also needs to read
@@ -141,9 +210,15 @@ jobs:
       # this, a change to it would never need the `🤖 usability:` receipt the script
       # otherwise supports.
       RECEIPT_SCREEN_PATHS: bin/floor.py
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
     steps:
       - uses: actions/checkout@v4
       - name: A reviewer receipt for this exact commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash bin/receipt-check.sh "${{ github.event.pull_request.number }}"
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            bash bin/receipt-check.sh "$PR_NUMBER" "$GITHUB_SHA"
+          else
+            bash bin/receipt-check.sh "$PR_NUMBER"
+          fi

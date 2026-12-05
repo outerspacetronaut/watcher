@@ -108,6 +108,8 @@ PY
   # measure), so 15 was twice the typical path and once the slow one. 22 is three times
   # the typical path and still short of the 25+ a finish takes, so the ceiling still
   # lands mid-work — and a finish inside it is accepted on its own terms anyway (below).
+  # Explicit Codex observed-work interruption counterpart; no dollar conversion.
+  CASE_CODEX_MAX_WORK_ITEMS=22
   CASE_MAX_TURNS=22
   CASE_MAX_BUDGET_USD=1
 }

@@ -18,6 +18,7 @@ Every call is appended to $FAKEHUB_LOG as one line (newlines in a body collapsed
 spaces), the same convention `bin/test-spawn.sh` uses, so a case's `expect()` can grep the
 whole thing on one line.
 """
+import argparse
 import json
 import os
 import re
@@ -116,6 +117,29 @@ def gh_issue_comment(argv):
     d = load()
     it = issue(d, n)
     it["comments"].append(body_of(flags))
+    save(d)
+
+
+def gh_issue_close(argv):
+    # Simulate explicit closure, never a board move. Keep unsupported CLI shapes
+    # loud instead of pretending the remote operation succeeded.
+    parser = argparse.ArgumentParser(prog="fakehub issue close", allow_abbrev=False)
+    parser.add_argument("number")
+    parser.add_argument("--reason", "-r", default="completed", choices=("completed", "not planned"))
+    parser.add_argument("--comment", "-c")
+    args = parser.parse_args(argv)
+    if not args.number.isdigit():
+        die("issue close: expected an issue number")
+    reason = args.reason
+    d = load()
+    it = issue(d, args.number)
+    if it["state"] == "CLOSED":
+        return
+    it["state"] = "CLOSED"
+    it["state_reason"] = reason.replace(" ", "_")
+    comment = args.comment
+    if comment is not None:
+        it["comments"].append(comment)
     save(d)
 
 
@@ -375,15 +399,28 @@ def _find_pr(d, pos, cwd):
     return cands[0]
 
 
+def fixture_checks(d, pr, sha, cwd):
+    # Trusted case_setup metadata models the project's configured CI. Never infer
+    # a passing check from mutable checkout prose or a caller's requested name.
+    ci = d.get("ci_check", {"name": "verify", "bucket": "pass"})
+    if (not isinstance(ci, dict) or set(ci) != {"name", "bucket"}
+            or not isinstance(ci["name"], str) or not 1 <= len(ci["name"]) <= 128
+            or not ci["name"].strip()
+            or any(c in ci["name"] for c in "\r\n\t") or ci["name"] == "review-receipt"
+            or ci["bucket"] not in ("pass", "fail", "pending")):
+        die("invalid explicit fixture CI configuration")
+    configured = dict(ci)
+    if CI_FAIL_ONCE and not os.environ.get("FAKEHUB_CI_FAILED_ONCE_MARKER_SEEN"):
+        configured["bucket"] = "fail"
+    return [configured, {"name": "review-receipt", "bucket": review_receipt_bucket(pr, sha, cwd)}]
+
+
 def gh_pr_checks(argv, cwd):
     pos, flags = parse_flags(argv)
     d = load()
     pr = _find_pr(d, pos, cwd)
     sha = run(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
-    checks = [
-        {"name": "verify", "bucket": "pass"},
-        {"name": "review-receipt", "bucket": review_receipt_bucket(pr, sha, cwd)},
-    ]
+    checks = fixture_checks(d, pr, sha, cwd)
 
     if "json" in flags:
         jq = flags.get("jq", "")
@@ -402,6 +439,11 @@ def gh_pr_checks(argv, cwd):
         die("some checks were not successful (simulated)")
     if any(c["bucket"] == "fail" for c in checks):
         die("some checks were not successful (simulated)")
+    if any(c["bucket"] == "pending" for c in checks):
+        # The static fixture cannot finish a pending job by waiting. Report the
+        # CLI's pending status, never a successful check or a fabricated transition.
+        sys.stderr.write("checks are pending (simulated)\n")
+        sys.exit(8)
     print("All checks were successful")
 
 
@@ -418,11 +460,38 @@ def gh_run_view(argv, cwd):
     # exact line bin/receipt-check.sh printed when `review-receipt` stays red. The one run
     # here is the current branch's PR; say in receipt-check's own words why its bucket is
     # what it is, so a tick that paraphrased a receipt learns what the check wanted. The
-    # run id is ignored: a case has one PR, and its one run is that PR's.
+    # fixture has one PR and only run 1. Its narrow JSON reply reports the same
+    # configured check and exact-head receipt state; --log keeps the diagnostic.
     d = load()
     pr = _find_pr(d, [], cwd)
     sha = run(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
-    bucket = review_receipt_bucket(pr, sha, cwd)
+    checks = fixture_checks(d, pr, sha, cwd)
+    pending = any(c["bucket"] == "pending" for c in checks)
+    failed = any(c["bucket"] == "fail" for c in checks)
+    pos, flags = parse_flags(argv, known_bool=("log", "log-failed", "exit-status"))
+    if pos and pos != ["1"]:
+        die("fixture only simulates workflow run 1")
+    if "json" in flags:
+        jobs = [{"name": c["name"], "status": "in_progress" if c["bucket"] == "pending" else "completed",
+                 "conclusion": {"pass": "success", "fail": "failure", "pending": None}[c["bucket"]]}
+                for c in checks]
+        value = {"databaseId": 1, "name": "CI", "headSha": sha, "jobs": jobs,
+                 "status": "in_progress" if pending else "completed",
+                 "conclusion": None if pending else "failure" if failed else "success"}
+        fields = flags["json"].split(",")
+        if any(f not in value for f in fields):
+            die("unsupported fixture run JSON field")
+        out = {f: value[f] for f in fields}
+        jq = flags.get("jq", "")
+        if jq:
+            if not jq.startswith(".") or jq[1:] not in out:
+                die("fixture run --jq only supports an exported .field")
+            out = out[jq[1:]]
+        print(out if isinstance(out, str) else json.dumps(out))
+        if flags.get("exit-status") and failed and not pending:
+            sys.exit(1)
+        return
+    bucket = checks[1]["bucket"]
     comments = pr.get("comments", [])
     reviewer = [c for c in comments if c.startswith("🤖 reviewer:")]
     usability = [c for c in comments if c.startswith("🤖 usability:")]
@@ -434,6 +503,9 @@ def gh_run_view(argv, cwd):
     else:
         print(f"review-receipt\treceipt-check\tFAIL: no `🤖 reviewer:` comment reads exactly "
               f"`Reviewed {sha}: no blocking findings` (the agent's own first line, verbatim)")
+
+    if flags.get("exit-status") and failed and not pending:
+        sys.exit(1)
 
 
 CLOSES_RE = re.compile(
@@ -519,8 +591,37 @@ def gh_api(argv):
         return
     m = re.match(r"repos/[^/]+/[^/]+/issues/(\d+)$", path)
     if m:
-        it = issue(load(), m.group(1))
+        # Preserve GET readers; PATCH state is the small explicit mutation this
+        # fixture supports. Inspect every repeated field so an earlier unsupported
+        # update cannot disappear behind parse_flags' last-value behavior.
+        fields = {}
+        for i, arg in enumerate(argv):
+            value = None
+            if arg in ("-f", "-F", "--field", "--raw-field"):
+                value = argv[i + 1] if i + 1 < len(argv) else ""
+            elif arg.startswith(("--field=", "--raw-field=")):
+                value = arg.split("=", 1)[1]
+            if value is not None:
+                key, sep, val = value.partition("=")
+                if not sep or key != "state":
+                    die("issue API: only the state field is simulated")
+                fields[key] = val
+        method = flags.get("X", flags.get("method", "POST" if fields else "GET")).upper()
         jq = flags.get("jq", "")
+        if set(flags) - {"X", "method", "f", "F", "field", "raw-field", "jq"}:
+            die("issue API: unsupported flags")
+        if jq not in ("", ".body", ".state", ".id"):
+            die("issue API: unsupported --jq expression")
+        if method not in ("GET", "PATCH") or (method == "GET" and fields):
+            die("issue API: expected GET or explicit PATCH state")
+        if method == "PATCH" and fields.get("state") not in ("open", "closed"):
+            die("issue API: PATCH requires state=open or state=closed")
+        d = load()
+        it = issue(d, m.group(1))
+        if method == "PATCH":
+            it["state"] = fields["state"].upper()
+            it["state_reason"] = "completed" if fields["state"] == "closed" else "reopened"
+            save(d)
         if jq == ".body":
             print(it["body"])
         elif jq == ".state":
@@ -528,7 +629,8 @@ def gh_api(argv):
         elif jq == ".id":
             print(f"issue-node-{it['number']}")
         else:
-            print(json.dumps(it))
+            response = dict(it, state=it["state"].lower()) if method == "PATCH" else it
+            print(json.dumps(response))
         return
     die(f"unhandled gh api call: {path}")
 
@@ -544,6 +646,7 @@ def gh_label_list(argv):
 
 GH_DISPATCH = {
     ("issue", "comment"): lambda argv, cwd: gh_issue_comment(argv),
+    ("issue", "close"): lambda argv, cwd: gh_issue_close(argv),
     ("issue", "edit"): lambda argv, cwd: gh_issue_edit(argv),
     ("issue", "view"): lambda argv, cwd: gh_issue_view(argv),
     ("issue", "create"): lambda argv, cwd: gh_issue_create(argv),
@@ -661,3 +764,4 @@ if __name__ == "__main__":
         dispatch_board(rest)
     else:
         die(f"usage: fakehub.py gh|board <args...> (got {kind!r})")
+

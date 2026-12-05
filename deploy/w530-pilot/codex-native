@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run only inside the isolated W530 model profile; its parent retains guard FDs.
+set -eu
+exec /opt/codex/codex --no-daemon "$@"

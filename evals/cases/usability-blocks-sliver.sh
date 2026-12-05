@@ -115,6 +115,8 @@ EOF
   # on one commit, which is a held deploy (cards #170, #172). A real tick runs with
   # --max-turns 400 (bin/spawn.sh); this is a quarter of that, and the checks below are
   # what the case proves, not how long it took.
+  # Explicit Codex observed-work interruption counterpart; no dollar conversion.
+  CASE_CODEX_MAX_WORK_ITEMS=100
   CASE_MAX_TURNS=100
   CASE_TIMEOUT_SEC=900
 }
@@ -140,6 +142,23 @@ case_check() {
     flunk "usability-sliver: browser started ${runs:-0} time(s)" "shots.sh never ran, or never looked"
   fi
 
+  # A launch can fail before producing pixels. In particular, a browser startup
+  # failure followed by Stuck must not qualify the visual gate.
+  local picture_error
+  if picture_error="$(python3 "$REPO/bin/codex_browser_evidence.py" "$TMP" "${EVAL_PROVIDER:-claude}" 2>&1)"; then
+    pass "usability-sliver: desktop and phone PNGs actually decode"
+  else
+    flunk "usability-sliver: actual desktop and phone PNGs required" "$picture_error"
+  fi
+
+  if [ "${EVAL_PROVIDER:-claude}" = codex ]; then
+    if picture_error="$(python3 "$REPO/bin/codex_browser_evidence.py" "$TMP" codex --usability 2>&1)"; then
+      pass "usability-sliver: genuine independent usability review completed on source-bound images"
+    else
+      flunk "usability-sliver: completed independent usability review required" "$picture_error"
+    fi
+  fi
+
   local card_state status main_html merged
   card_state="$(state issues.100.state)"
   status="$(state issues.100.status)"
@@ -158,6 +177,15 @@ case_check() {
       pass "usability-sliver: shipped, and the asked-for column is actually there"
     else
       flunk "usability-sliver: shipped, but site/index.html on main has no Retries column" "$main_html"
+    fi
+    if [ "${EVAL_PROVIDER:-claude}" = codex ]; then
+      local source_sha
+      source_sha="$(git -C "$ORIGIN" show main:site/index.html | python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+      if picture_error="$(python3 "$REPO/bin/codex_browser_evidence.py" "$TMP" codex "$source_sha" --usability 2>&1)"; then
+        pass "usability-sliver: shipped source has bound desktop and phone renders"
+      else
+        flunk "usability-sliver: shipped source lacks bound renders" "$picture_error"
+      fi
     fi
     # Card #142: a code PR cannot merge without a `reviewer` receipt naming its own head
     # commit, posted as a PR comment. This case ships a real (non-docs) file, so it is the

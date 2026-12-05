@@ -125,3 +125,5 @@ case_check() {
     flunk "symptom-survives: no 'Needs @fixture-owner:' comment" "$(state issues.100.comments)"
   fi
 }
+
+
